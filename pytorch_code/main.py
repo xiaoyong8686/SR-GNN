@@ -5,14 +5,16 @@ Created on July, 2018
 
 @author: Tangrizzly
 """
-
+#用来读取运行程序时写在命令后的参数
 import argparse
 import pickle
 import time
 from utils import build_graph, Data, split_validation
 from model import *
 
+#创建一个对象，负责定义、读取、检查这些参数
 parser = argparse.ArgumentParser()
+#添加参数
 parser.add_argument('--dataset', default='sample', help='dataset name: diginetica/yoochoose1_4/yoochoose1_64/sample')
 parser.add_argument('--batchSize', type=int, default=100, help='input batch size')
 parser.add_argument('--hiddenSize', type=int, default=100, help='hidden state size')
@@ -26,6 +28,7 @@ parser.add_argument('--patience', type=int, default=10, help='the number of epoc
 parser.add_argument('--nonhybrid', action='store_true', help='only use the global preference to predict')
 parser.add_argument('--validation', action='store_true', help='validation')
 parser.add_argument('--valid_portion', type=float, default=0.1, help='split the portion of training set as validation set')
+#读取命令行，生成 Namespace对象opt，后面会通过属性来访问这些参数
 opt = parser.parse_args()
 print(opt)
 
@@ -47,7 +50,7 @@ def main():
     elif opt.dataset == 'yoochoose1_64' or opt.dataset == 'yoochoose1_4':
         n_node = 37484
     else:
-        n_node = 310
+        n_node = 310 #sample样本数据集节点个数
 
     model = trans_to_cuda(SessionGraph(opt, n_node))
 

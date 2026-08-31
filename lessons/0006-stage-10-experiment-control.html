@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 10：训练入口与实验控制</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 10</p>
+    <h1>训练入口、验证与实验控制</h1>
+    <p class="subtitle">本课补齐 PyTorch 主线的外层控制：参数如何进入模型、数据如何选择、一个 epoch 如何记录最佳结果，以及 early stopping 为什么会停止训练。</p>
+  </section>
+  <section>
+    <h2>1. 本课对应哪些代码？</h2>
+    <table class="code-map">
+      <thead><tr><th>位置</th><th>内容</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td><code>main.py</code> 第 15–30 行</td><td><code>argparse</code></td><td>定义命令行超参数。</td></tr>
+        <tr><td><code>main.py</code> 第 33–52 行</td><td>读取 pickle、构造 <code>Data</code>、实例化模型</td><td>把磁盘数据变成可训练模型。</td></tr>
+        <tr><td><code>main.py</code> 第 54–78 行</td><td>epoch、最佳指标、early stopping</td><td>控制完整实验。</td></tr>
+        <tr><td><code>utils.py</code> 第 41–52 行</td><td><code>split_validation()</code></td><td>可选地从训练数据中随机切出验证集。</td></tr>
+        <tr><td><code>model.py</code> 第 90–94、157–173 行</td><td>初始化、学习率调度、训练日志</td><td>把训练策略接入 epoch 循环。</td></tr>
+      </tbody>
+    </table>
+    <div class="card note"><p><strong>本课边界：</strong>GNN、会话表示、loss、Hit@20 和 MRR@20 已在前九课讲过。本课只解释是谁调用它们、何时停止，以及实验设置从哪里来。</p></div>
+  </section>
+  <section>
+    <h2>2. 从运行命令到模型的一条链</h2>
+    <pre><code>python main.py --dataset sample --hiddenSize 100 --epoch 30
+    ↓
+argparse 产生 opt
+    ↓
+读取 datasets/sample/train.txt 与 test.txt
+    ↓
+Data(...) 整理数据
+    ↓
+SessionGraph(opt, n_node)
+    ↓
+for epoch in range(opt.epoch):
+    train_test(...)
+    记录最好 Hit / MRR
+    必要时 early stopping</code></pre>
+  </section>
+  <section>
+    <h2>3. <code>argparse</code>：<code>opt</code> 从哪里来？</h2>
+    <pre><code>parser.add_argument('--hiddenSize', type=int, default=100)
+parser.add_argument('--epoch', type=int, default=30)
+parser.add_argument('--lr', type=float, default=0.001)
+...
+opt = parser.parse_args()</code></pre>
+    <p><code>opt</code> 是一个配置对象。若没有在命令行额外指定参数，便使用默认值；例如：</p>
+    <pre><code>opt.hiddenSize = 100
+opt.epoch      = 30
+opt.lr         = 0.001
+opt.batchSize  = 100</code></pre>
+    <table class="term-table">
+      <thead><tr><th>参数</th><th>影响哪里</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>dataset</code></td><td>读取路径、<code>n_node</code></td><td>选择 sample、diginetica 或 yoochoose 数据集。</td></tr>
+        <tr><td><code>hiddenSize</code></td><td>embedding、GNN、attention</td><td>隐藏向量维度 <code>H</code>。</td></tr>
+        <tr><td><code>batchSize</code></td><td><code>generate_batch()</code></td><td>每次一起训练多少条 session。</td></tr>
+        <tr><td><code>lr</code>、<code>l2</code></td><td>Adam</td><td>学习率与 L2 正则强度。</td></tr>
+        <tr><td><code>step</code></td><td><code>GNN.forward()</code></td><td>图传播执行多少轮。</td></tr>
+        <tr><td><code>nonhybrid</code></td><td><code>compute_scores()</code></td><td>是否只使用全局表示，不与 <code>ht</code> 融合。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section>
+    <h2>4. 读取数据与验证集分支</h2>
+    <pre><code>train_data = pickle.load(open('../datasets/' + opt.dataset + '/train.txt', 'rb'))
+
+if opt.validation:
+    train_data, valid_data = split_validation(train_data, opt.valid_portion)
+    test_data = valid_data
+else:
+    test_data = pickle.load(open('../datasets/' + opt.dataset + '/test.txt', 'rb'))</code></pre>
+    <p>磁盘上的 <code>train.txt</code> 是 pickle 保存的二元组：</p>
+    <pre><code>(sessions, targets)</code></pre>
+    <p>不加 <code>--validation</code> 时，训练集和预先准备好的测试集分别读取。加上它后，代码不读取 <code>test.txt</code>，而是从训练数据中随机切出一部分作验证集。</p>
+    <p><code>split_validation(train_set, 0.1)</code> 的过程是：</p>
+    <pre><code>原训练集 100 条样本
+    ↓ 随机打乱样本下标
+前 90 条 → 新训练集
+后 10 条 → 验证集</code></pre>
+    <div class="card warn"><p><strong>研究提醒：</strong>这是一种随机验证划分；正式复现论文结果时，通常仍以数据预处理中按时间切好的 <code>test.txt</code> 作为最终测试集。</p></div>
+  </section>
+  <section>
+    <h2>5. 为什么还要包一层 <code>Data</code>？</h2>
+    <pre><code>train_data = Data(train_data, shuffle=True)
+test_data = Data(test_data, shuffle=False)</code></pre>
+    <p>此处传入的仍是 <code>(sessions, targets)</code>。<code>Data</code> 会补齐序列、生成 mask、保存 targets，并提供 <code>generate_batch()</code> 与 <code>get_slice()</code>。</p>
+    <p>训练集设置 <code>shuffle=True</code>，每个 epoch 会随机重排样本；测试集设置 <code>False</code>，便于稳定复现评估顺序。</p>
+  </section>
+  <section>
+    <h2>6. <code>n_node</code> 为什么是固定数字？</h2>
+    <pre><code>if opt.dataset == 'diginetica':
+    n_node = 43098
+elif opt.dataset == 'yoochoose1_64' or opt.dataset == 'yoochoose1_4':
+    n_node = 37484
+else:
+    n_node = 310</code></pre>
+    <p><code>n_node</code> 是 embedding 表的总行数，不是某一个 batch 的图节点数。它必须至少覆盖预处理后全部物品 id：</p>
+    <pre><code>self.embedding = nn.Embedding(self.n_node, self.hidden_size)</code></pre>
+    <p>由于预处理把真实物品重新编号为从 1 开始，且 0 留给 padding，所以数字通常是“真实物品数加 1”。</p>
+  </section>
+  <section>
+    <h2>7. 创建模型、设备与初始化</h2>
+    <pre><code>model = trans_to_cuda(SessionGraph(opt, n_node))</code></pre>
+    <p>创建 <code>SessionGraph</code> 时，构造函数会创建 embedding、GNN、attention、交叉熵、Adam、学习率调度器，并调用 <code>reset_parameters()</code> 随机初始化所有可学习参数。</p>
+    <p><code>trans_to_cuda()</code> 会检查 GPU 是否可用：可用时调用 <code>.cuda()</code>，否则保持在 CPU。模型和后续 batch 张量必须放在同一个设备上。</p>
+  </section>
+  <section>
+    <h2>8. epoch 循环与最佳结果</h2>
+    <pre><code>best_result = [0, 0]
+best_epoch = [0, 0]
+bad_counter = 0
+
+for epoch in range(opt.epoch):
+    hit, mrr = train_test(model, train_data, test_data)
+    flag = 0
+    ... 根据 hit / mrr 更新 best_result ...
+    bad_counter += 1 - flag
+    if bad_counter >= opt.patience:
+        break</code></pre>
+    <p><code>train_test()</code> 每轮都会先训练所有训练 batch，再评估测试/验证 batch，返回本轮的 <code>hit</code>、<code>mrr</code>。</p>
+    <table class="term-table">
+      <thead><tr><th>变量</th><th>形状/初值</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>best_result</code></td><td><code>[0, 0]</code></td><td>截至目前的最好 Hit@20 与 MRR@20。</td></tr>
+        <tr><td><code>best_epoch</code></td><td><code>[0, 0]</code></td><td>两个最佳指标各自出现在哪个 epoch。</td></tr>
+        <tr><td><code>flag</code></td><td><code>0</code> 或 <code>1</code></td><td>本轮是否至少刷新了一个最佳指标。</td></tr>
+        <tr><td><code>bad_counter</code></td><td>从 <code>0</code> 开始</td><td>连续多少轮没有刷新任何最佳指标。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section>
+    <h2>9. early stopping 如何工作？</h2>
+    <p>假设 <code>patience = 3</code>：</p>
+    <pre><code>epoch 0：刷新 MRR          → flag = 1，bad_counter = 0
+epoch 1：没有刷新任何指标    → flag = 0，bad_counter = 1
+epoch 2：没有刷新任何指标    → flag = 0，bad_counter = 2
+epoch 3：没有刷新任何指标    → flag = 0，bad_counter = 3，停止训练</code></pre>
+    <p>这样可以避免模型长期没有进步却继续消耗时间，也有助于减少过拟合。注意：只要 Hit 或 MRR 任意一个变好，<code>flag</code> 就会变为 1，计数器会重置。</p>
+  </section>
+  <section>
+    <h2>10. 学习率调度与训练日志</h2>
+    <pre><code>model.scheduler.step()
+print('start training: ', datetime.datetime.now())</code></pre>
+    <p>每轮进入 <code>train_test()</code> 时，<code>StepLR</code> 推进一次；默认每 3 个 epoch 把学习率乘以 0.1。日志打印当前时间，以及训练中累计的 loss，方便观察训练是否正常进行。</p>
+    <p>这里的调度器是训练策略的一部分，不会改变数据、session 图或目标标签。</p>
+  </section>
+  <section>
+    <h2>11. <code>build_graph()</code> 为什么存在却没有使用？</h2>
+    <pre><code># all_train_seq = pickle.load(...)
+# g = build_graph(all_train_seq)</code></pre>
+    <p><code>utils.py</code> 中的 <code>build_graph()</code> 会统计整个训练集的物品转移边并按入边权重归一化，得到一个全局有向图。</p>
+    <p>但 PyTorch 主流程把这两行注释掉了，并且后续模型也没有接收 <code>g</code>。实际运行的是每个 batch 内的会话图 <code>A</code>。因此它是仓库保留的未启用辅助代码，不属于当前 SR-GNN 训练路径。</p>
+  </section>
+  <section>
+    <h2>12. 主流程总图</h2>
+    <pre><code>命令行参数 → opt
+    ↓
+pickle train/test 数据
+    ↓
+Data: padding、mask、batch、会话图
+    ↓
+SessionGraph: embedding、GNN、attention、scores
+    ↓
+train_test: loss、backward、Adam、Hit@20、MRR@20
+    ↓
+main: 保存最佳指标、early stopping、输出运行时间</code></pre>
+  </section>
+  <section>
+    <h2>13. 小测验</h2>
+    <div class="quiz" data-quiz><p><strong>问题 1：</strong><code>--validation</code> 开启后，<code>test_data</code> 来自哪里？</p><button data-correct="true">从训练数据随机切出的验证集</button><button data-correct="false">原始 test.txt</button><button data-correct="false">候选物品 embedding</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 2：</strong><code>n_node</code> 主要决定什么？</p><button data-correct="true">embedding 表的行数</button><button data-correct="false">每条 session 的长度</button><button data-correct="false">topk 的 K 值</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 3：</strong>什么情况下 <code>bad_counter</code> 会增加？</p><button data-correct="true">本 epoch 的 Hit 和 MRR 都没有刷新最佳值</button><button data-correct="false">loss 小于 0</button><button data-correct="false">batch 中有 padding</button><p class="feedback" data-feedback></p></div>
+  </section>
+  <section><h2>参考</h2><ul><li><a href="../reference/sr-gnn-code-learning-map.html">SR-GNN 代码学习地图</a></li><li><a href="../pytorch_code/main.py">main.py</a></li><li><a href="./0005-stage-9-loss-evaluation.html">阶段 9：打分、损失和评估</a></li></ul></section>
+</main>
+</body>
+</html>

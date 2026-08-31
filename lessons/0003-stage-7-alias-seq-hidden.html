@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 7：alias_inputs 与 seq_hidden</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 7</p>
+    <h1>alias_inputs 与 seq_hidden</h1>
+    <p class="subtitle">
+      本课学习 GNN 输出的图节点表示 <code>hidden</code>，如何通过 <code>alias_inputs</code> 还原成原始 session 点击顺序，得到后续计算会话表示所需的 <code>seq_hidden</code>。
+    </p>
+  </section>
+
+  <section>
+    <h2>1. 本阶段对应的代码位置</h2>
+    <p>阶段 7 是 SR-GNN 从“图节点表示”回到“序列位置表示”的桥。它连接了前面的会话图/GNN 和后面的 session 表示计算。</p>
+    <table class="code-map">
+      <thead>
+        <tr>
+          <th>代码文件与行号</th>
+          <th>代码内容</th>
+          <th>本阶段学习重点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>utils.py</code> 第 149–152 行</td>
+          <td>生成并返回 <code>alias_inputs</code></td>
+          <td>理解 <code>alias_inputs</code> 是“原始 session 位置 → 图节点位置”的映射表。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 127–134 行</td>
+          <td>外层 <code>forward(model, i, data)</code> 取 batch、转 Tensor、执行 <code>hidden = model(items, A)</code></td>
+          <td>理解此时的 <code>hidden</code> 是 GNN 后的图节点表示，形状是 <code>[B, M, H]</code>。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 135–136 行</td>
+          <td><code>get = lambda i: hidden[i][alias_inputs[i]]</code> 和 <code>seq_hidden = torch.stack(...)</code></td>
+          <td>本阶段核心：用 <code>alias_inputs</code> 把图节点表示恢复成原始 session 顺序。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 137 行</td>
+          <td><code>return targets, model.compute_scores(seq_hidden, mask)</code></td>
+          <td>理解 <code>seq_hidden</code> 会进入下一阶段，用于计算 session 表示和候选物品分数。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card note">
+      <p><strong>本课边界：</strong>阶段 7 只讲如何得到 <code>seq_hidden</code>。下一阶段才讲 <code>compute_scores()</code> 如何用 <code>seq_hidden</code> 计算局部/全局会话表示。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 为什么需要从图节点顺序还原成 session 顺序？</h2>
+    <p>SR-GNN 有两个不同的“顺序”。这点非常重要。</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>顺序</th>
+          <th>例子</th>
+          <th>用途</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>原始 session 点击顺序</td>
+          <td><code>[1, 2, 3, 2]</code></td>
+          <td>表示用户真实点击路径。后面计算 session 表示时，需要按这个顺序取最后点击、做 attention。</td>
+        </tr>
+        <tr>
+          <td>图节点顺序</td>
+          <td><code>[1, 2, 3]</code></td>
+          <td>构图时对物品去重，每个物品只保留一个节点。GNN 输出按这个顺序排列。</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>问题来了：</p>
+    <pre><code>GNN 输出 hidden 是图节点顺序:
+[1, 2, 3]
+
+但 session 表示需要原始点击顺序:
+[1, 2, 3, 2]</code></pre>
+    <p>所以需要一张“索引地图”告诉模型：</p>
+    <pre><code>原始 session 的每个位置
+应该去图节点 hidden 的哪个位置取向量</code></pre>
+    <p>这张索引地图就是 <code>alias_inputs</code>。</p>
+  </section>
+
+  <section>
+    <h2>3. 先看 <code>alias_inputs</code> 如何生成</h2>
+    <p>在 <code>utils.py</code> 第 149–150 行：</p>
+    <pre><code># 记录原始 session 序列里的每个物品，在去重节点列表 node 里的位置
+alias_inputs.append([np.where(node == i)[0][0] for i in u_input])</code></pre>
+    <p>用一条 session 举例：</p>
+    <pre><code>u_input = [1, 2, 3, 2]
+node = [1, 2, 3]</code></pre>
+    <p>逐个查位置：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>原始 session 位置</th>
+          <th>物品 id</th>
+          <th>它在 <code>node</code> 中的位置</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>第 0 位</td>
+          <td><code>1</code></td>
+          <td><code>node[0]</code></td>
+        </tr>
+        <tr>
+          <td>第 1 位</td>
+          <td><code>2</code></td>
+          <td><code>node[1]</code></td>
+        </tr>
+        <tr>
+          <td>第 2 位</td>
+          <td><code>3</code></td>
+          <td><code>node[2]</code></td>
+        </tr>
+        <tr>
+          <td>第 3 位</td>
+          <td><code>2</code></td>
+          <td><code>node[1]</code></td>
+        </tr>
+      </tbody>
+    </table>
+    <p>所以：</p>
+    <pre><code>alias_inputs = [0, 1, 2, 1]</code></pre>
+    <div class="card success">
+      <p><strong>一句话：</strong><code>alias_inputs</code> 不是物品 id，而是“每个原始点击位置在去重图节点列表中的下标”。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>4. 带 padding 的例子</h2>
+    <p>如果另一条 session 是：</p>
+    <pre><code>u_input = [2, 3, 0, 0]
+node = [0, 2, 3]</code></pre>
+    <p>逐个查位置：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>原始位置</th>
+          <th>物品 id</th>
+          <th>在 <code>node</code> 中的位置</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>第 0 位</td>
+          <td><code>2</code></td>
+          <td><code>node[1]</code></td>
+        </tr>
+        <tr>
+          <td>第 1 位</td>
+          <td><code>3</code></td>
+          <td><code>node[2]</code></td>
+        </tr>
+        <tr>
+          <td>第 2 位</td>
+          <td><code>0</code></td>
+          <td><code>node[0]</code></td>
+        </tr>
+        <tr>
+          <td>第 3 位</td>
+          <td><code>0</code></td>
+          <td><code>node[0]</code></td>
+        </tr>
+      </tbody>
+    </table>
+    <p>所以：</p>
+    <pre><code>alias_inputs = [1, 2, 0, 0]</code></pre>
+    <p>注意，padding 位置也会有映射，但后面计算 session 表示时会通过 <code>mask</code> 屏蔽 padding 位置。</p>
+  </section>
+
+  <section>
+    <h2>5. 当前 batch 的完整例子</h2>
+    <p>假设当前 batch 有两条 session：</p>
+    <pre><code>session 1 = [1, 2, 3, 2]
+session 2 = [2, 3, 0, 0]</code></pre>
+    <p>对应图节点列表：</p>
+    <pre><code>items = [
+  [1, 2, 3],
+  [0, 2, 3]
+]</code></pre>
+    <p>对应映射：</p>
+    <pre><code>alias_inputs = [
+  [0, 1, 2, 1],
+  [1, 2, 0, 0]
+]</code></pre>
+    <p>设：</p>
+    <div class="formula">
+      <p><span class="shape">B = 2</span> 当前 batch 有 2 条 session</p>
+      <p><span class="shape">M = 3</span> 每条图有 3 个节点位置</p>
+      <p><span class="shape">L = 4</span> 每条原始 session padding 后长度是 4</p>
+      <p><span class="shape">H = 100</span> 每个节点向量维度</p>
+    </div>
+    <p>那么：</p>
+    <pre><code>hidden.shape       = [B, M, H] = [2, 3, 100]
+alias_inputs.shape = [B, L]    = [2, 4]</code></pre>
+  </section>
+
+  <section>
+    <h2>6. GNN 输出的 <code>hidden</code> 是什么顺序？</h2>
+    <p>阶段 6 结束后：</p>
+    <pre><code>hidden = model(items, A)</code></pre>
+    <p>得到的是图节点顺序的表示。</p>
+    <p>为了看得更清楚，我们先不写 100 维向量，假设每个节点向量只有 2 维：</p>
+    <pre><code># 第 1 条 session 图 items[0] = [1, 2, 3]
+hidden[0] = [
+  [10, 11],   # node 0: 物品 1 的 GNN 后表示
+  [20, 21],   # node 1: 物品 2 的 GNN 后表示
+  [30, 31]    # node 2: 物品 3 的 GNN 后表示
+]
+
+# 第 2 条 session 图 items[1] = [0, 2, 3]
+hidden[1] = [
+  [ 0,  1],   # node 0: padding 0 的表示
+  [20, 22],   # node 1: 物品 2 的表示
+  [30, 33]    # node 2: 物品 3 的表示
+]</code></pre>
+    <p>这里最关键的是：<code>hidden[0]</code> 的第 0、1、2 行对应 <code>items[0]</code> 的第 0、1、2 个节点，不是原始 session 的每个点击位置。</p>
+  </section>
+
+  <section>
+    <h2>7. 核心代码：用 <code>alias_inputs</code> 取回 session 顺序</h2>
+    <p>看 <code>model.py</code> 第 135 行：</p>
+    <pre><code>get = lambda i: hidden[i][alias_inputs[i]]</code></pre>
+    <p>这行可以先翻译成普通函数：</p>
+    <pre><code>def get(i):
+    return hidden[i][alias_inputs[i]]</code></pre>
+    <p>它的意思是：</p>
+    <pre><code>对于第 i 条 session，
+先取出它的图节点表示 hidden[i]，
+再根据 alias_inputs[i] 指定的位置，
+把节点表示重新排列成原始 session 顺序。</code></pre>
+
+    <h3>7.1 对第 1 条 session 执行</h3>
+    <p>第 1 条：</p>
+    <pre><code>hidden[0] = [
+  [10, 11],   # 物品 1
+  [20, 21],   # 物品 2
+  [30, 31]    # 物品 3
+]
+
+alias_inputs[0] = [0, 1, 2, 1]</code></pre>
+    <p>执行：</p>
+    <pre><code>hidden[0][alias_inputs[0]]
+= hidden[0][[0, 1, 2, 1]]</code></pre>
+    <p>结果是：</p>
+    <pre><code>[
+  hidden[0][0],   # 物品 1
+  hidden[0][1],   # 物品 2
+  hidden[0][2],   # 物品 3
+  hidden[0][1]    # 物品 2 再次出现
+]</code></pre>
+    <p>代入数值：</p>
+    <pre><code>[
+  [10, 11],
+  [20, 21],
+  [30, 31],
+  [20, 21]
+]</code></pre>
+    <p>这就恢复成原始 session <code>[1, 2, 3, 2]</code> 的顺序了。</p>
+
+    <h3>7.2 对第 2 条 session 执行</h3>
+    <pre><code>hidden[1] = [
+  [ 0,  1],   # padding 0
+  [20, 22],   # 物品 2
+  [30, 33]    # 物品 3
+]
+
+alias_inputs[1] = [1, 2, 0, 0]</code></pre>
+    <p>执行：</p>
+    <pre><code>hidden[1][alias_inputs[1]]
+= hidden[1][[1, 2, 0, 0]]</code></pre>
+    <p>结果：</p>
+    <pre><code>[
+  [20, 22],   # 物品 2
+  [30, 33],   # 物品 3
+  [ 0,  1],   # padding 0
+  [ 0,  1]    # padding 0
+]</code></pre>
+    <p>后面的 padding 位置虽然也取了向量，但下一阶段会用 <code>mask=[1,1,0,0]</code> 屏蔽掉。</p>
+  </section>
+
+  <section>
+    <h2>8. <code>lambda</code> 是什么？</h2>
+    <p>这行：</p>
+    <pre><code>get = lambda i: hidden[i][alias_inputs[i]]</code></pre>
+    <p><code>lambda</code> 是 Python 中定义简短匿名函数的写法。它等价于：</p>
+    <pre><code>def get(i):
+    return hidden[i][alias_inputs[i]]</code></pre>
+    <p>所以不要被 <code>lambda</code> 吓到。这里它只是为了写得短一点。</p>
+    <div class="card note">
+      <p><strong>初学建议：</strong>你读代码时可以在脑子里自动把 <code>lambda</code> 改写成普通 <code>def</code> 函数，这样更容易理解。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>9. <code>torch.stack</code> 做什么？</h2>
+    <p>看 <code>model.py</code> 第 136 行：</p>
+    <pre><code>seq_hidden = torch.stack([get(i) for i in torch.arange(len(alias_inputs)).long()])</code></pre>
+    <p>先拆里面的列表推导式：</p>
+    <pre><code>[get(i) for i in torch.arange(len(alias_inputs)).long()]</code></pre>
+    <p>如果当前 batch 有两条 session：</p>
+    <pre><code>len(alias_inputs) = 2
+torch.arange(len(alias_inputs)).long() = [0, 1]</code></pre>
+    <p>所以列表推导式等价于：</p>
+    <pre><code>[
+  get(0),
+  get(1)
+]</code></pre>
+    <p>也就是：</p>
+    <pre><code>[
+  第 1 条 session 还原后的序列表示,
+  第 2 条 session 还原后的序列表示
+]</code></pre>
+    <p>每个 <code>get(i)</code> 的形状是：</p>
+    <pre><code>[L, H]</code></pre>
+    <p><code>torch.stack(...)</code> 会把这些 <code>[L,H]</code> 的张量叠成一个 batch：</p>
+    <pre><code>[L, H] + [L, H] + ...
+→ [B, L, H]</code></pre>
+    <p>所以最终：</p>
+    <pre><code>seq_hidden.shape = [B, L, H]</code></pre>
+  </section>
+
+  <section>
+    <h2>10. <code>hidden</code> 和 <code>seq_hidden</code> 的区别</h2>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>变量</th>
+          <th>形状</th>
+          <th>顺序</th>
+          <th>用途</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>hidden</code></td>
+          <td><code>[B, M, H]</code></td>
+          <td>图节点顺序，即 <code>items</code> 的顺序</td>
+          <td>GNN 输出，每个去重节点一个表示</td>
+        </tr>
+        <tr>
+          <td><code>seq_hidden</code></td>
+          <td><code>[B, L, H]</code></td>
+          <td>原始 session 点击顺序，即 <code>inputs</code> / <code>mask</code> 的顺序</td>
+          <td>后面计算 local/global session representation</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>这里的 <code>M</code> 和 <code>L</code> 不一定一样：</p>
+    <ul>
+      <li><code>M</code>：一条 session 图中去重后的节点数量。</li>
+      <li><code>L</code>：原始 session padding 后的序列长度。</li>
+    </ul>
+    <p>比如：</p>
+    <pre><code>原始 session: [1, 2, 3, 2]  → L = 4
+去重图节点:  [1, 2, 3]     → M = 3</code></pre>
+  </section>
+
+  <section>
+    <h2>11. 为什么不能直接用 <code>hidden</code> 计算 session 表示？</h2>
+    <p>因为 <code>hidden</code> 是去重后的图节点顺序，它丢失了原始点击位置的信息。</p>
+    <p>例如：</p>
+    <pre><code>原始 session = [1, 2, 3, 2]
+图节点 items = [1, 2, 3]</code></pre>
+    <p>如果直接用 <code>hidden</code>，模型只看到：</p>
+    <pre><code>[物品1, 物品2, 物品3]</code></pre>
+    <p>但它不知道原始 session 最后一次点击又回到了物品 <code>2</code>。</p>
+    <p>而 SR-GNN 后面计算局部会话表示时，会取最后一个真实点击位置：</p>
+    <pre><code>ht = hidden[batch_index, last_real_position]</code></pre>
+    <p>所以必须先得到按原始序列顺序排列的 <code>seq_hidden</code>，这样最后点击位置才是对的。</p>
+    <div class="card success">
+      <p><strong>一句话：</strong><code>hidden</code> 是“图节点表示”；<code>seq_hidden</code> 是“原始点击序列每个位置的表示”。后面要做会话表示，所以必须用 <code>seq_hidden</code>。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>12. 阶段 7 总流程图</h2>
+    <pre><code>Data.get_slice(i)
+    ↓
+items:        [B, M]      # 图节点物品 id
+alias_inputs: [B, L]      # 原始序列位置 → 图节点位置
+mask:         [B, L]
+    ↓
+hidden = model(items, A)
+    ↓
+hidden:       [B, M, H]   # GNN 后的图节点表示
+    ↓
+get(i) = hidden[i][alias_inputs[i]]
+    ↓
+每条 session 得到: [L, H]
+    ↓
+seq_hidden = torch.stack([...])
+    ↓
+seq_hidden:   [B, L, H]   # 原始 session 顺序的节点表示</code></pre>
+  </section>
+
+  <section>
+    <h2>13. 和会话意图研究的关系</h2>
+    <p>阶段 7 非常重要，因为“会话意图”通常依赖用户点击顺序。</p>
+    <p>GNN 让每个物品节点融合图结构信息，但如果不恢复原始点击顺序，就很难判断：</p>
+    <ul>
+      <li>哪个物品是最后点击？</li>
+      <li>哪些历史点击更接近当前意图？</li>
+      <li>attention 应该对哪些时间位置分配权重？</li>
+    </ul>
+    <p>所以 <code>alias_inputs → seq_hidden</code> 是从“图表示”进入“会话意图表示”的必要桥梁。</p>
+  </section>
+
+  <section>
+    <h2>14. 容易混淆点整理</h2>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>容易混的点</th>
+          <th>正确理解</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>alias_inputs</code> 是物品 id 吗？</td>
+          <td>不是。它是物品在 <code>node/items</code> 中的位置下标。</td>
+        </tr>
+        <tr>
+          <td><code>hidden</code> 和 <code>seq_hidden</code> 都是节点表示，有什么区别？</td>
+          <td><code>hidden</code> 按图节点顺序排列；<code>seq_hidden</code> 按原始 session 点击顺序排列。</td>
+        </tr>
+        <tr>
+          <td>为什么同一个物品可以在 <code>seq_hidden</code> 中出现多次？</td>
+          <td>因为原始 session 中同一物品可能被点击多次，例如 <code>[1,2,3,2]</code> 中物品 2 出现两次。</td>
+        </tr>
+        <tr>
+          <td>padding 位置也会被取向量吗？</td>
+          <td>会，但后面会用 <code>mask</code> 屏蔽，不把 padding 当真实点击。</td>
+        </tr>
+        <tr>
+          <td><code>torch.stack</code> 是拼接向量维度吗？</td>
+          <td>不是这里的重点。它是把多条 session 的 <code>[L,H]</code> 表示叠成一个 batch，得到 <code>[B,L,H]</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>15. 小测验</h2>
+    <div class="quiz" data-quiz>
+      <p><strong>问题 1：</strong><code>alias_inputs</code> 记录的是什么？</p>
+      <button data-correct="false">目标物品编号</button>
+      <button data-correct="true">图节点位置</button>
+      <button data-correct="false">邻接矩阵权重</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 2：</strong>如果 <code>hidden.shape=[B,M,H]</code>，<code>alias_inputs.shape=[B,L]</code>，那么 <code>seq_hidden.shape</code> 是什么？</p>
+      <button data-correct="false">[B,M,H]</button>
+      <button data-correct="true">[B,L,H]</button>
+      <button data-correct="false">[L,M,H]</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 3：</strong><code>hidden[i][alias_inputs[i]]</code> 的作用是什么？</p>
+      <button data-correct="false">计算损失</button>
+      <button data-correct="false">更新参数</button>
+      <button data-correct="true">恢复顺序</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 4：</strong>为什么不能直接用 <code>hidden</code> 计算 session 表示？</p>
+      <button data-correct="false">维度太小</button>
+      <button data-correct="true">顺序不对</button>
+      <button data-correct="false">没有梯度</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="card note">
+      <p><strong>学完本页后，请尝试不用看答案回答：</strong></p>
+      <ol class="checkpoint">
+        <li><code>alias_inputs</code> 是如何从 <code>u_input</code> 和 <code>node</code> 得到的？</li>
+        <li><code>hidden</code> 的顺序是什么？</li>
+        <li><code>hidden[i][alias_inputs[i]]</code> 为什么能恢复原始 session 顺序？</li>
+        <li><code>torch.stack</code> 在这里得到什么形状？</li>
+        <li><code>seq_hidden</code> 为什么是下一阶段计算 session 表示的输入？</li>
+      </ol>
+      <p>如果任何一个问题不清楚，可以直接问我，我们继续用小例子拆。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>参考</h2>
+    <ul>
+      <li><a href="../reference/sr-gnn-code-learning-map.html">SR-GNN 代码学习地图</a></li>
+      <li><a href="./0002-stage-6-gnn-cell.html">上一课：阶段 6 GNNCell 门控传播</a></li>
+      <li><a href="https://ojs.aaai.org/index.php/AAAI/article/view/3804">SR-GNN AAAI 官方论文页</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

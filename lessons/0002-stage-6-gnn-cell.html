@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 6：GNNCell 门控传播</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 6</p>
+    <h1>GNNCell 门控传播</h1>
+    <p class="subtitle">
+      本课详细学习 SR-GNN 如何用会话图邻接矩阵 <code>A</code> 更新节点表示 <code>hidden</code>：先分别聚合入边和出边消息，再用类似 GRU 的门控机制生成新的节点向量。
+    </p>
+  </section>
+
+  <section>
+    <h2>1. 本阶段对应的代码位置</h2>
+    <p>阶段 6 主要对应 <code>pytorch_code/model.py</code> 中的 <code>GNN</code> 类。它是 SR-GNN 模型里真正执行图上传播的部分。</p>
+    <table class="code-map">
+      <thead>
+        <tr>
+          <th>代码文件与行号</th>
+          <th>代码内容</th>
+          <th>本阶段学习重点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>model.py</code> 第 18–34 行</td>
+          <td><code>class GNN</code> 的初始化：保存 <code>step</code>、<code>hidden_size</code>，创建门控参数和入边/出边线性层</td>
+          <td>理解 GNN 模块提前准备了哪些可学习参数。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 36–48 行</td>
+          <td><code>GNNCell(self, A, hidden)</code></td>
+          <td>本阶段核心：入边消息、出边消息、门控更新、输出新节点表示。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 50–53 行</td>
+          <td><code>GNN.forward(self, A, hidden)</code></td>
+          <td>理解 <code>step</code> 控制 GNNCell 重复传播几次。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 93 行</td>
+          <td><code>hidden = self.gnn(A, hidden)</code></td>
+          <td>阶段 5 和阶段 6 的连接点：这里会进入 <code>GNN.forward()</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card note">
+      <p><strong>本课边界：</strong>我们会细讲 GNNCell 内部每一组变量的作用和形状，但不要求你立刻背熟 GRU 的完整数学推导。当前目标是看懂代码如何流动。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 前置回顾：阶段 5 给阶段 6 传来了什么？</h2>
+    <p>阶段 5 中，模型内部执行了：</p>
+    <pre><code>hidden = self.embedding(inputs)
+hidden = self.gnn(A, hidden)</code></pre>
+    <p>进入阶段 6 时，<code>self.gnn(A, hidden)</code> 拿到两个东西：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>变量</th>
+          <th>形状</th>
+          <th>含义</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>A</code></td>
+          <td><code>[B, M, 2M]</code></td>
+          <td>当前 batch 的会话图邻接矩阵。前半部分是入边信息，后半部分是出边信息。</td>
+        </tr>
+        <tr>
+          <td><code>hidden</code></td>
+          <td><code>[B, M, H]</code></td>
+          <td>embedding 后的节点向量。每个 session 图节点都有一个 <code>H</code> 维表示。</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>设：</p>
+    <div class="formula">
+      <p><span class="shape">B</span> 当前 batch 中 session 图数量</p>
+      <p><span class="shape">M</span> 当前 batch 中每条图补齐后的节点数</p>
+      <p><span class="shape">H</span> hidden size，默认 100</p>
+    </div>
+    <p>阶段 6 的目标是：</p>
+    <pre><code>输入:
+A:      [B, M, 2M]
+hidden: [B, M, H]
+
+输出:
+hy:     [B, M, H]</code></pre>
+  </section>
+
+  <section>
+    <h2>3. 小例子：为什么要分入边和出边？</h2>
+    <p>假设一条 session 是：</p>
+    <pre><code>[1, 2, 3, 2]</code></pre>
+    <p>它的点击转移图是：</p>
+    <pre><code>1 → 2
+2 → 3
+3 → 2</code></pre>
+    <p>对物品 <code>2</code> 来说，它既有入边，也有出边：</p>
+    <ul>
+      <li>入边：<code>1 → 2</code>、<code>3 → 2</code>，表示哪些物品转移到了它。</li>
+      <li>出边：<code>2 → 3</code>，表示它又转移到了哪个物品。</li>
+    </ul>
+    <p>SR-GNN 希望节点同时看到这两类方向信息。因此在 <code>A</code> 里保存：</p>
+    <pre><code>A[:, :, :M]      # 入边部分
+A[:, :, M:2M]    # 出边部分</code></pre>
+    <div class="card success">
+      <p><strong>先记一句：</strong>入边告诉节点“谁指向我”；出边告诉节点“我指向谁”。GNNCell 会分别处理这两类消息。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>4. GNN 初始化：先准备哪些参数？</h2>
+    <p>看 <code>model.py</code> 第 18–34 行：</p>
+    <pre><code>class GNN(Module):
+    def __init__(self, hidden_size, step=1):
+        super(GNN, self).__init__()
+        self.step = step
+        self.hidden_size = hidden_size
+        self.input_size = hidden_size * 2
+        self.gate_size = 3 * hidden_size
+        self.w_ih = Parameter(torch.Tensor(self.gate_size, self.input_size))
+        self.w_hh = Parameter(torch.Tensor(self.gate_size, self.hidden_size))
+        self.b_ih = Parameter(torch.Tensor(self.gate_size))
+        self.b_hh = Parameter(torch.Tensor(self.gate_size))
+        self.b_iah = Parameter(torch.Tensor(self.hidden_size))
+        self.b_oah = Parameter(torch.Tensor(self.hidden_size))
+
+        self.linear_edge_in = nn.Linear(self.hidden_size, self.hidden_size, bias=True)
+        self.linear_edge_out = nn.Linear(self.hidden_size, self.hidden_size, bias=True)
+        self.linear_edge_f = nn.Linear(self.hidden_size, self.hidden_size, bias=True)</code></pre>
+
+    <div class="line-walk">
+      <div class="row">
+        <div class="code-cell">self.step = step</div>
+        <div class="explain-cell"><p>保存传播步数。默认 <code>step=1</code>，表示每次 forward 执行一次 <code>GNNCell</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">self.hidden_size = hidden_size</div>
+        <div class="explain-cell"><p>保存节点向量维度 <code>H</code>。在 SR-GNN 默认配置里通常是 100。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">self.input_size = hidden_size * 2</div>
+        <div class="explain-cell"><p>因为后面会把入边消息和出边消息拼接，所以输入门控单元的维度是 <code>2H</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">self.gate_size = 3 * hidden_size</div>
+        <div class="explain-cell"><p>门控单元会一次性计算三组东西：reset gate、input/update gate、new candidate，所以是 <code>3H</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">w_ih, w_hh, b_ih, b_hh</div>
+        <div class="explain-cell"><p>这些是门控更新使用的可学习参数。<code>ih</code> 可以理解成 input-hidden，<code>hh</code> 可以理解成 hidden-hidden。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">linear_edge_in/out</div>
+        <div class="explain-cell"><p>分别处理入边邻居向量和出边邻居向量。它们会先对 <code>hidden</code> 做线性变换，再参与邻接矩阵乘法。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">linear_edge_f</div>
+        <div class="explain-cell"><p>这个层在当前 PyTorch 代码里定义了，但没有被实际使用。初学时先知道它不参与主流程即可。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. <code>step</code> 是什么？为什么 GNN 要循环？</h2>
+    <p>看 <code>model.py</code> 第 50–53 行：</p>
+    <pre><code>def forward(self, A, hidden):
+    for i in range(self.step):
+        hidden = self.GNNCell(A, hidden)
+    return hidden</code></pre>
+    <p>这段代码的意思是：重复执行 <code>GNNCell</code>，执行次数由 <code>self.step</code> 控制。</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th><code>step</code></th>
+          <th>执行效果</th>
+          <th>直观理解</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>1</code></td>
+          <td>执行一次 <code>GNNCell</code></td>
+          <td>节点主要融合一跳邻居信息。</td>
+        </tr>
+        <tr>
+          <td><code>2</code></td>
+          <td>执行两次 <code>GNNCell</code></td>
+          <td>节点有机会间接融合更远一点的邻居信息。</td>
+        </tr>
+        <tr>
+          <td><code>更多</code></td>
+          <td>传播更深</td>
+          <td>可能捕获更远关系，但也可能引入噪声、计算更慢。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card note">
+      <p><strong>默认情况：</strong><code>main.py</code> 中 <code>--step</code> 默认是 <code>1</code>，所以通常只执行一次 <code>GNNCell</code>。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>6. GNNCell 总览：它分成三大块</h2>
+    <p>核心代码在 <code>model.py</code> 第 36–48 行：</p>
+    <pre><code>def GNNCell(self, A, hidden):
+    input_in = torch.matmul(A[:, :, :A.shape[1]], self.linear_edge_in(hidden)) + self.b_iah
+    input_out = torch.matmul(A[:, :, A.shape[1]: 2 * A.shape[1]], self.linear_edge_out(hidden)) + self.b_oah
+    inputs = torch.cat([input_in, input_out], 2)
+    gi = F.linear(inputs, self.w_ih, self.b_ih)
+    gh = F.linear(hidden, self.w_hh, self.b_hh)
+    i_r, i_i, i_n = gi.chunk(3, 2)
+    h_r, h_i, h_n = gh.chunk(3, 2)
+    resetgate = torch.sigmoid(i_r + h_r)
+    inputgate = torch.sigmoid(i_i + h_i)
+    newgate = torch.tanh(i_n + resetgate * h_n)
+    hy = newgate + inputgate * (hidden - newgate)
+    return hy</code></pre>
+    <p>先不要被这段吓住。它可以拆成三块：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>代码块</th>
+          <th>做什么</th>
+          <th>输出形状</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>第 37–39 行</td>
+          <td>分别聚合入边消息和出边消息，再拼接</td>
+          <td><code>inputs: [B, M, 2H]</code></td>
+        </tr>
+        <tr>
+          <td>第 40–43 行</td>
+          <td>用线性层生成三组门控相关向量</td>
+          <td>每组都是 <code>[B, M, H]</code></td>
+        </tr>
+        <tr>
+          <td>第 44–48 行</td>
+          <td>计算门控，生成更新后的节点表示 <code>hy</code></td>
+          <td><code>hy: [B, M, H]</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>7. 第一块：入边消息 <code>input_in</code></h2>
+    <pre><code>input_in = torch.matmul(
+    A[:, :, :A.shape[1]],
+    self.linear_edge_in(hidden)
+) + self.b_iah</code></pre>
+    <p>我们一点点拆。</p>
+
+    <h3>7.1 <code>A[:, :, :A.shape[1]]</code> 是什么？</h3>
+    <p>如果：</p>
+    <pre><code>A.shape = [B, M, 2M]</code></pre>
+    <p>那么：</p>
+    <pre><code>A.shape[1] = M</code></pre>
+    <p>所以：</p>
+    <pre><code>A[:, :, :A.shape[1]]
+= A[:, :, :M]</code></pre>
+    <p>意思是取 <code>A</code> 最后一维的前 <code>M</code> 列，也就是入边邻接矩阵部分。</p>
+    <p>形状变成：</p>
+    <pre><code>A_in = A[:, :, :M]
+A_in.shape = [B, M, M]</code></pre>
+
+    <h3>7.2 <code>self.linear_edge_in(hidden)</code> 是什么？</h3>
+    <p><code>hidden</code> 的形状是：</p>
+    <pre><code>hidden.shape = [B, M, H]</code></pre>
+    <p><code>linear_edge_in</code> 是一个线性层：</p>
+    <pre><code>nn.Linear(H, H)</code></pre>
+    <p>它会对每个节点的 <code>H</code> 维向量做一次线性变换，输出形状仍然是：</p>
+    <pre><code>self.linear_edge_in(hidden).shape = [B, M, H]</code></pre>
+
+    <h3>7.3 <code>torch.matmul(...)</code> 在这里做什么？</h3>
+    <p>现在有：</p>
+    <pre><code>A_in:                    [B, M, M]
+linear_edge_in(hidden):  [B, M, H]</code></pre>
+    <p>矩阵乘法后：</p>
+    <pre><code>input_in:                [B, M, H]</code></pre>
+    <p>人话理解：</p>
+    <pre><code>对于每个节点，
+根据入边邻接矩阵 A_in，
+把指向它的邻居节点向量加权聚合起来。</code></pre>
+    <p>最后加上偏置：</p>
+    <pre><code>+ self.b_iah</code></pre>
+    <p><code>b_iah</code> 的形状是 <code>[H]</code>，会自动广播到每个节点上。</p>
+  </section>
+
+  <section>
+    <h2>8. 第二块：出边消息 <code>input_out</code></h2>
+    <pre><code>input_out = torch.matmul(
+    A[:, :, A.shape[1]: 2 * A.shape[1]],
+    self.linear_edge_out(hidden)
+) + self.b_oah</code></pre>
+    <p>这行和 <code>input_in</code> 很像，只是换成了 <code>A</code> 的后半部分。</p>
+    <p>因为 <code>A.shape[1] = M</code>，所以：</p>
+    <pre><code>A[:, :, A.shape[1]: 2 * A.shape[1]]
+= A[:, :, M:2M]</code></pre>
+    <p>它取的是出边邻接矩阵部分，形状也是：</p>
+    <pre><code>A_out.shape = [B, M, M]</code></pre>
+    <p>然后：</p>
+    <pre><code>self.linear_edge_out(hidden).shape = [B, M, H]</code></pre>
+    <p>矩阵乘法后：</p>
+    <pre><code>input_out.shape = [B, M, H]</code></pre>
+    <p>人话理解：</p>
+    <pre><code>对于每个节点，
+根据出边邻接矩阵 A_out，
+聚合它指向的邻居节点信息。</code></pre>
+  </section>
+
+  <section>
+    <h2>9. 第三步：拼接入边和出边消息</h2>
+    <pre><code>inputs = torch.cat([input_in, input_out], 2)</code></pre>
+    <p>此时：</p>
+    <pre><code>input_in.shape  = [B, M, H]
+input_out.shape = [B, M, H]</code></pre>
+    <p><code>torch.cat(..., 2)</code> 表示沿着第 2 维拼接，也就是沿着最后的向量维度拼接。</p>
+    <p>所以：</p>
+    <pre><code>inputs.shape = [B, M, 2H]</code></pre>
+    <p>这一步的含义是：</p>
+    <pre><code>每个节点的新输入 =
+[
+  入边聚合消息,
+  出边聚合消息
+]</code></pre>
+    <div class="card success">
+      <p><strong>核心句：</strong>GNNCell 先分别得到入边消息和出边消息，再把它们拼成一个 <code>2H</code> 维向量，作为门控更新的输入。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>10. 第四步：生成门控所需的三组向量</h2>
+    <pre><code>gi = F.linear(inputs, self.w_ih, self.b_ih)
+gh = F.linear(hidden, self.w_hh, self.b_hh)</code></pre>
+    <p>这两行分别从两个来源产生门控信息：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>变量</th>
+          <th>输入</th>
+          <th>含义</th>
+          <th>输出形状</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>gi</code></td>
+          <td><code>inputs: [B, M, 2H]</code></td>
+          <td>来自“入边+出边聚合消息”的门控计算</td>
+          <td><code>[B, M, 3H]</code></td>
+        </tr>
+        <tr>
+          <td><code>gh</code></td>
+          <td><code>hidden: [B, M, H]</code></td>
+          <td>来自“节点旧 hidden 状态”的门控计算</td>
+          <td><code>[B, M, 3H]</code></td>
+        </tr>
+      </tbody>
+    </table>
+    <p>为什么输出是 <code>3H</code>？因为后面要拆成三份：</p>
+    <pre><code>i_r, i_i, i_n = gi.chunk(3, 2)
+h_r, h_i, h_n = gh.chunk(3, 2)</code></pre>
+    <p><code>chunk(3, 2)</code> 的意思是：沿着第 2 维，把最后一维平均切成 3 块。</p>
+    <p>所以：</p>
+    <pre><code>gi: [B, M, 3H]
+→ i_r: [B, M, H]
+→ i_i: [B, M, H]
+→ i_n: [B, M, H]</code></pre>
+    <p><code>gh</code> 同理：</p>
+    <pre><code>gh: [B, M, 3H]
+→ h_r: [B, M, H]
+→ h_i: [B, M, H]
+→ h_n: [B, M, H]</code></pre>
+  </section>
+
+  <section>
+    <h2>11. 第五步：计算三个门</h2>
+    <p>现在进入门控部分：</p>
+    <pre><code>resetgate = torch.sigmoid(i_r + h_r)
+inputgate = torch.sigmoid(i_i + h_i)
+newgate = torch.tanh(i_n + resetgate * h_n)</code></pre>
+
+    <h3>11.1 <code>resetgate</code>：重置门</h3>
+    <pre><code>resetgate = torch.sigmoid(i_r + h_r)</code></pre>
+    <p><code>sigmoid</code> 会把数值压到 <code>0</code> 到 <code>1</code> 之间。你可以把它理解成一个“开关比例”。</p>
+    <p><code>resetgate</code> 控制旧隐藏状态中有多少信息参与候选新状态的计算。</p>
+
+    <h3>11.2 <code>inputgate</code>：输入门 / 更新门</h3>
+    <pre><code>inputgate = torch.sigmoid(i_i + h_i)</code></pre>
+    <p>它也在 <code>0</code> 到 <code>1</code> 之间。后面它会控制：最终输出 <code>hy</code> 更偏向旧的 <code>hidden</code>，还是更偏向新的 <code>newgate</code>。</p>
+
+    <h3>11.3 <code>newgate</code>：候选新状态</h3>
+    <pre><code>newgate = torch.tanh(i_n + resetgate * h_n)</code></pre>
+    <p><code>newgate</code> 是模型根据当前聚合消息和旧状态计算出来的“候选新节点表示”。</p>
+    <p>这里的：</p>
+    <pre><code>resetgate * h_n</code></pre>
+    <p>表示先用重置门控制旧状态信息，再参与候选状态计算。</p>
+  </section>
+
+  <section>
+    <h2>12. 第六步：得到更新后的节点表示 <code>hy</code></h2>
+    <pre><code>hy = newgate + inputgate * (hidden - newgate)
+return hy</code></pre>
+    <p>这行看起来有点绕。你可以把它改写成等价形式：</p>
+    <pre><code>hy = inputgate * hidden + (1 - inputgate) * newgate</code></pre>
+    <p>这样就更容易理解：</p>
+    <ul>
+      <li>如果 <code>inputgate</code> 接近 <code>1</code>，输出更接近旧的 <code>hidden</code>。</li>
+      <li>如果 <code>inputgate</code> 接近 <code>0</code>，输出更接近新的 <code>newgate</code>。</li>
+    </ul>
+    <p>也就是说，门控机制不是粗暴地完全替换旧节点表示，而是学习一个比例：</p>
+    <pre><code>保留多少旧信息 + 接收多少新信息</code></pre>
+    <p>最终：</p>
+    <pre><code>hy.shape = [B, M, H]</code></pre>
+    <p>它就是当前 GNNCell 输出的更新后节点表示。</p>
+  </section>
+
+  <section>
+    <h2>13. 阶段 6 总流程图</h2>
+    <pre><code>输入:
+A:      [B, M, 2M]
+hidden: [B, M, H]
+
+切分邻接矩阵:
+A_in  = A[:, :, :M]     → [B, M, M]
+A_out = A[:, :, M:2M]   → [B, M, M]
+
+聚合消息:
+input_in  = A_in  × linear_edge_in(hidden)   → [B, M, H]
+input_out = A_out × linear_edge_out(hidden)  → [B, M, H]
+
+拼接:
+inputs = cat([input_in, input_out])          → [B, M, 2H]
+
+门控:
+gi, gh                                      → [B, M, 3H]
+chunk                                       → 每组 [B, M, H]
+resetgate, inputgate, newgate               → [B, M, H]
+
+输出:
+hy                                          → [B, M, H]</code></pre>
+    <div class="card success">
+      <p><strong>阶段 6 一句话：</strong>GNNCell 用 <code>A</code> 找邻居，用 <code>hidden</code> 提供节点向量，先聚合入边/出边消息，再通过门控机制决定每个节点如何更新。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>14. 容易混淆点整理</h2>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>容易混的点</th>
+          <th>正确理解</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>self.gnn = GNN(...)</code> 和 <code>self.gnn(A, hidden)</code> 是一回事吗？</td>
+          <td>不是。前者是在初始化时创建 GNN 模块；后者是在 forward 时真正使用这个模块计算。</td>
+        </tr>
+        <tr>
+          <td><code>step</code> 是节点数吗？</td>
+          <td>不是。<code>step</code> 是 GNNCell 重复传播的次数。</td>
+        </tr>
+        <tr>
+          <td><code>A.shape[1]</code> 是什么？</td>
+          <td>如果 <code>A.shape=[B,M,2M]</code>，那么 <code>A.shape[1]=M</code>，也就是每条图的节点数。</td>
+        </tr>
+        <tr>
+          <td><code>input_in</code> 和 <code>input_out</code> 是最终输出吗？</td>
+          <td>不是。它们只是入边/出边聚合消息，后面还要经过门控机制生成 <code>hy</code>。</td>
+        </tr>
+        <tr>
+          <td>GNNCell 会改变节点数吗？</td>
+          <td>不会。它更新每个节点的向量内容，形状仍是 <code>[B,M,H]</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>15. 和会话意图研究的关系</h2>
+    <p>阶段 6 是 SR-GNN 从“会话图结构”走向“上下文节点表示”的关键步骤。</p>
+    <p>对于会话意图研究来说，这里有一个重要理解：</p>
+    <ul>
+      <li>如果只用 embedding，节点表示更像全局物品属性。</li>
+      <li>经过 GNNCell 后，节点表示融合了当前 session 的转移结构。</li>
+      <li>后续的局部意图 <code>ht</code> 和全局表示 <code>a</code>，都是基于 GNN 后的 <code>hidden</code> 构造的。</li>
+    </ul>
+    <p>所以如果未来你想设计“更强的会话意图建模”，可能会在这些地方动刀：</p>
+    <pre><code>1. 改 A：重新设计会话图结构
+2. 改 GNNCell：重新设计信息传播方式
+3. 改 hidden 后的聚合：重新设计 session/intent 表示</code></pre>
+  </section>
+
+  <section>
+    <h2>16. 小测验</h2>
+    <div class="quiz" data-quiz>
+      <p><strong>问题 1：</strong><code>step</code> 控制什么？</p>
+      <button data-correct="false">节点总数</button>
+      <button data-correct="true">传播次数</button>
+      <button data-correct="false">候选数量</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 2：</strong>如果 <code>A.shape=[B,M,2M]</code>，<code>A[:, :, :A.shape[1]]</code> 取到什么？</p>
+      <button data-correct="true">入边部分</button>
+      <button data-correct="false">目标标签</button>
+      <button data-correct="false">物品编号</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 3：</strong><code>torch.cat([input_in, input_out], 2)</code> 后形状是什么？</p>
+      <button data-correct="false">[B,M,H]</button>
+      <button data-correct="true">[B,M,2H]</button>
+      <button data-correct="false">[B,H,2M]</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 4：</strong><code>hy</code> 表示什么？</p>
+      <button data-correct="false">原始编号</button>
+      <button data-correct="false">邻接矩阵</button>
+      <button data-correct="true">更新表示</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="card note">
+      <p><strong>学完本页后，请尝试不用看答案回答：</strong></p>
+      <ol class="checkpoint">
+        <li>阶段 6 对应 <code>model.py</code> 哪几段代码？</li>
+        <li><code>step</code> 是什么？</li>
+        <li><code>input_in</code> 和 <code>input_out</code> 分别怎么来？</li>
+        <li><code>inputs = torch.cat(..., 2)</code> 为什么最后一维变成 <code>2H</code>？</li>
+        <li><code>gi.chunk(3, 2)</code> 为什么能拆成三组？</li>
+        <li><code>hy</code> 和输入 <code>hidden</code> 的形状、含义有什么变化？</li>
+      </ol>
+      <p>如果其中任何一个说不清楚，就回到对应小节，或者直接问我继续拆。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>参考</h2>
+    <ul>
+      <li><a href="../reference/sr-gnn-code-learning-map.html">SR-GNN 代码学习地图</a></li>
+      <li><a href="./0001-stage-5-embedding-forward.html">上一课：阶段 5 Embedding 与模型 forward</a></li>
+      <li><a href="https://ojs.aaai.org/index.php/AAAI/article/view/3804">SR-GNN AAAI 官方论文页</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

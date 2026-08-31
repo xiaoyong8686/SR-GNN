@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 9：打分、损失和评估</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 9</p>
+    <h1>打分、损失和评估</h1>
+    <p class="subtitle">本课接住阶段 8 的 <code>scores</code>：训练时怎样用真实答案计算损失并更新参数，测试时又怎样用 <code>topk(20)</code> 得到 Hit@20 和 MRR@20。</p>
+  </section>
+
+  <section>
+    <h2>1. 本阶段对应的代码位置</h2>
+    <p>阶段 8 已经得到每条 session 对所有候选物品的分数。阶段 9 要回答：正确答案在哪一列、模型错得多不多、测试排名好不好。</p>
+    <table class="code-map">
+      <thead><tr><th>位置</th><th>代码</th><th>学习重点</th></tr></thead>
+      <tbody>
+        <tr><td><code>model.py</code> 第 165–169 行</td><td><code>forward</code>、<code>CrossEntropyLoss</code>、<code>backward</code>、<code>step</code></td><td>一次训练 batch 如何从预测走到参数更新。</td></tr>
+        <tr><td><code>model.py</code> 第 181–188 行</td><td><code>topk(20)</code>、<code>np.isin</code>、<code>1 / rank</code></td><td>如何评估前 20 个推荐。</td></tr>
+        <tr><td><code>model.py</code> 第 102–104 行</td><td><code>embedding.weight[1:]</code>、<code>scores</code></td><td>复习输出列与真实物品 id 的映射。</td></tr>
+      </tbody>
+    </table>
+    <div class="card note"><p><strong>本课前提：</strong>你已经知道 <code>a</code> 是最终会话表示，而 <code>scores</code> 是它对所有候选物品的打分。若这一步还不稳，先回看<a href="./0004-stage-8-compute-scores-session-representation.html">阶段 8</a>。</p></div>
+  </section>
+
+  <section>
+    <h2>2. 一眼看完整闭环</h2>
+    <pre><code>历史点击 session
+    ↓
+forward(model, i, data)
+    ↓
+scores: 每个候选物品的预测分数
+    ↓
+targets - 1: 真实物品对应的 scores 列下标
+    ↓
+CrossEntropyLoss(scores, targets - 1)
+    ↓
+loss.backward()     计算梯度
+optimizer.step()    更新模型参数
+
+测试时不更新参数:
+scores → topk(20) → Hit@20 / MRR@20</code></pre>
+    <p>训练的核心目标是：让真实下一次点击物品所在的那一列分数越来越高。</p>
+  </section>
+
+  <section>
+    <h2>3. <code>scores</code> 的列对应谁？</h2>
+    <p>阶段 8 的最后两行：</p>
+    <pre><code>b = self.embedding.weight[1:]
+scores = torch.matmul(a, b.transpose(1, 0))</code></pre>
+    <p>物品 id <code>0</code> 是 padding，不是可推荐的真实物品。<code>weight[1:]</code> 跳过它以后，<code>scores</code> 的列与原始物品 id 的关系如下：</p>
+    <table class="term-table">
+      <thead><tr><th><code>scores</code> 列下标</th><th>原始物品 id</th></tr></thead>
+      <tbody>
+        <tr><td><code>0</code></td><td><code>1</code></td></tr>
+        <tr><td><code>1</code></td><td><code>2</code></td></tr>
+        <tr><td><code>2</code></td><td><code>3</code></td></tr>
+        <tr><td><code>...</code></td><td><code>...</code></td></tr>
+      </tbody>
+    </table>
+    <p>如果 batch 有 <code>B</code> 条 session、真实物品有 <code>N = n_node - 1</code> 个：</p>
+    <pre><code>scores.shape = [B, N]</code></pre>
+    <p>每一行都是一条 session 的“候选物品排行榜”，但目前还只是原始分数，不是概率。</p>
+  </section>
+
+  <section>
+    <h2>4. 为什么要用 <code>targets - 1</code>？</h2>
+    <p>假设一条 session 的真实下一次点击是原始物品 <code>3</code>：</p>
+    <pre><code>target = 3</code></pre>
+    <p>由于 <code>scores</code> 已经去掉了原始物品 id <code>0</code>，物品 <code>3</code> 实际位于：</p>
+    <pre><code>scores 的第 2 列</code></pre>
+    <p>交叉熵所需的标签是“正确类别在输出的哪一列”，所以要重编号：</p>
+    <pre><code>target - 1 = 3 - 1 = 2</code></pre>
+    <div class="card success"><p><strong>一句话：</strong><code>targets - 1</code> 没有改变真实答案；它只把原始物品 id 转成 <code>scores</code> 的列下标。</p></div>
+    <div class="card warn"><p><strong>容易混淆：</strong>不是因为 target 是 padding 才减 1。target 是真实物品 id，从 1 开始；减 1 是为了与删掉 padding 后的输出列对齐。</p></div>
+  </section>
+
+  <section>
+    <h2>5. 手推一个最小例子</h2>
+    <pre><code>scores = [[1.2, 0.3, 2.1, -0.4]]
+# shape: [1, 4]
+
+# scores 列下标:      0    1    2     3
+# 原始物品 id:        1    2    3     4
+
+targets = [3]
+targets - 1 = [2]</code></pre>
+    <p>这表示：真实答案是“第 2 列”，目前模型给这一列的分数是 <code>2.1</code>。训练会让它相对其他列更有优势。</p>
+  </section>
+
+  <section>
+    <h2>6. <code>CrossEntropyLoss</code> 如何比较预测与答案？</h2>
+    <p>模型初始化时定义：</p>
+    <pre><code>self.loss_function = nn.CrossEntropyLoss()</code></pre>
+    <p>训练时使用：</p>
+    <pre><code>loss = model.loss_function(scores, targets - 1)</code></pre>
+    <table class="term-table">
+      <thead><tr><th>输入</th><th>shape</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>scores</code></td><td><code>[B, N]</code></td><td>每条 session 对全部 <code>N</code> 个候选物品的 logits，数值可以为正也可以为负。</td></tr>
+        <tr><td><code>targets - 1</code></td><td><code>[B]</code></td><td>每条 session 正确物品所在的列下标，必须是整数类型 <code>long</code>。</td></tr>
+      </tbody>
+    </table>
+    <p>概念上，交叉熵会先把一行 <code>scores</code> 通过 softmax 转成概率，再查看真实列获得的概率，并用负对数产生损失。真实列概率越接近 1，损失越小。</p>
+    <div class="card note"><p><strong>为什么代码里没有 softmax？</strong><code>CrossEntropyLoss</code> 内部已经完成数值稳定的 softmax 相关计算。因此应直接传入原始 <code>scores</code>，不应手动 softmax 后再传入。</p></div>
+  </section>
+
+  <section>
+    <h2>7. 一次训练 batch 的六步</h2>
+    <pre><code>model.optimizer.zero_grad()
+targets, scores = forward(model, i, train_data)
+targets = trans_to_cuda(torch.Tensor(targets).long())
+loss = model.loss_function(scores, targets - 1)
+loss.backward()
+model.optimizer.step()</code></pre>
+    <div class="line-walk">
+      <div class="row"><div class="code-cell"><code>zero_grad()</code></div><div class="explain-cell"><p>清空上一个 batch 留下的梯度。PyTorch 默认会把梯度累积起来。</p></div></div>
+      <div class="row"><div class="code-cell"><code>forward(...)</code></div><div class="explain-cell"><p>完成图构建、GNN 传播、会话表示与物品打分，返回真实标签和预测分数。</p></div></div>
+      <div class="row"><div class="code-cell"><code>.long()</code></div><div class="explain-cell"><p>类别标签必须是整数张量；它代表列下标，不是向量或浮点分数。</p></div></div>
+      <div class="row"><div class="code-cell"><code>loss = ...</code></div><div class="explain-cell"><p>比较每行的预测分数和正确列下标，得到一个标量误差。</p></div></div>
+      <div class="row"><div class="code-cell"><code>loss.backward()</code></div><div class="explain-cell"><p>反向追溯计算所有可学习参数的梯度，但此时还没有修改参数。</p></div></div>
+      <div class="row"><div class="code-cell"><code>optimizer.step()</code></div><div class="explain-cell"><p>Adam 根据梯度真正更新参数，让未来的预测更偏向正确物品。</p></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>8. 误差会传回哪些地方？</h2>
+    <p><code>loss</code> 直接比较的是最后的 <code>scores</code>，但它会沿计算图一路传回模型前面的所有可学习参数，包括：</p>
+    <ul>
+      <li>物品 embedding 表 <code>self.embedding.weight</code>；</li>
+      <li>GNNCell 的消息变换和门控参数；</li>
+      <li>attention 的 <code>linear_one</code>、<code>linear_two</code>、<code>linear_three</code>；</li>
+      <li>hybrid 模式下的 <code>linear_transform</code>。</li>
+    </ul>
+    <p>这就是端到端训练：模型不需要人工指定“哪一层应该改多少”，反向传播会根据 loss 自动计算每个参数的调整方向。</p>
+  </section>
+
+  <section>
+    <h2>9. 测试阶段为什么不更新模型？</h2>
+    <p>训练结束后，代码调用：</p>
+    <pre><code>model.eval()</code></pre>
+    <p>随后只计算：</p>
+    <pre><code>targets, scores = forward(model, i, test_data)</code></pre>
+    <p>没有 <code>backward()</code> 和 <code>optimizer.step()</code>。测试集的职责是公平地检查模型的泛化能力，不应该被模型用来学习。</p>
+  </section>
+
+  <section>
+    <h2>10. <code>scores.topk(20)[1]</code> 在取什么？</h2>
+    <pre><code>sub_scores = scores.topk(20)[1]</code></pre>
+    <p><code>topk(20)</code> 对每行取最大的 20 个分数，并返回两个结果：</p>
+    <pre><code>scores.topk(20)[0]  # 前 20 名的分数
+scores.topk(20)[1]  # 前 20 名对应的列下标</code></pre>
+    <p>这里选 <code>[1]</code>，因为评估需要知道推荐了哪些候选物品。</p>
+    <pre><code>scores = [[0.2, 1.5, -0.1, 2.4, 0.9]]
+
+scores.topk(3)[0] = [[2.4, 1.5, 0.9]]
+scores.topk(3)[1] = [[3,   1,   4  ]]</code></pre>
+    <p>这三个列下标对应的原始物品 id 是 <code>[4, 2, 5]</code>。因为原始 id = 列下标 + 1。</p>
+  </section>
+
+  <section>
+    <h2>11. Hit@20：真实物品有没有进入前 20？</h2>
+    <p>代码是：</p>
+    <pre><code>hit.append(np.isin(target - 1, score))</code></pre>
+    <p><code>score</code> 是某条 session 的 top-20 列下标列表，<code>target - 1</code> 是正确列下标。若正确列出现在列表中，结果为 <code>True</code>，否则为 <code>False</code>。</p>
+    <pre><code>top-3 列下标 = [3, 1, 4]
+真实物品 id = 2
+真实列下标 = 2 - 1 = 1
+
+np.isin(1, [3, 1, 4])  # True</code></pre>
+    <p>最后：</p>
+    <pre><code>hit = np.mean(hit) * 100</code></pre>
+    <p>把所有样本的命中结果取平均并转成百分比，就是 Hit@20。</p>
+  </section>
+
+  <section>
+    <h2>12. MRR@20：命中了以后排第几？</h2>
+    <pre><code>if len(np.where(score == target - 1)[0]) == 0:
+    mrr.append(0)
+else:
+    mrr.append(1 / (np.where(score == target - 1)[0][0] + 1))</code></pre>
+    <p><code>np.where(...)[0][0]</code> 找到正确物品在推荐列表中的位置。列表位置从 0 开始，因此加 1 后才是真实名次。</p>
+    <table class="term-table">
+      <thead><tr><th>正确物品名次</th><th>列表位置</th><th>本样本 MRR 值</th></tr></thead>
+      <tbody>
+        <tr><td>第 1 名</td><td><code>0</code></td><td><code>1 / (0 + 1) = 1</code></td></tr>
+        <tr><td>第 2 名</td><td><code>1</code></td><td><code>1 / (1 + 1) = 0.5</code></td></tr>
+        <tr><td>第 5 名</td><td><code>4</code></td><td><code>1 / (4 + 1) = 0.2</code></td></tr>
+        <tr><td>不在前 20</td><td>找不到</td><td><code>0</code></td></tr>
+      </tbody>
+    </table>
+    <div class="card success"><p><strong>记忆方法：</strong>Hit 关心“找到了吗”；MRR 关心“找到了以后排得多靠前”。</p></div>
+  </section>
+
+  <section>
+    <h2>13. 三个样本同时看 Hit 与 MRR</h2>
+    <pre><code>样本 1：正确物品在第 1 名  → Hit = 1，MRR = 1
+样本 2：正确物品在第 4 名  → Hit = 1，MRR = 1/4 = 0.25
+样本 3：正确物品不在前 20 → Hit = 0，MRR = 0
+
+Hit@20 = (1 + 1 + 0) / 3 × 100 = 66.67
+MRR@20 = (1 + 0.25 + 0) / 3 × 100 = 41.67</code></pre>
+    <p>两个模型可能拥有类似的 Hit@20，但更常把正确物品排在前几名的模型，会拥有更高的 MRR@20。</p>
+  </section>
+
+  <section>
+    <h2>14. 本阶段的形状和编号地图</h2>
+    <pre><code>阶段 8 输出:
+a:       [B, H]       最终 session 表示
+b:       [N, H]       N = n_node - 1 个真实候选物品
+scores:  [B, N]       每行是一个分类问题
+
+训练标签:
+targets:     [B]      原始物品 id，范围 1..N
+targets - 1: [B]      scores 列下标，范围 0..N-1
+
+训练:
+CrossEntropyLoss(scores, targets - 1) → 标量 loss
+loss.backward() → 计算梯度
+optimizer.step() → 更新参数
+
+测试:
+scores.topk(20)[1] → [B, 20] 的候选列下标
+对比 targets - 1 → Hit@20、MRR@20</code></pre>
+  </section>
+
+  <section>
+    <h2>15. 容易混淆点</h2>
+    <table class="term-table">
+      <thead><tr><th>容易混淆的说法</th><th>正确理解</th></tr></thead>
+      <tbody>
+        <tr><td><code>scores</code> 是概率吗？</td><td>不是。它是未归一化的 logits；交叉熵内部才进行 softmax 相关计算。</td></tr>
+        <tr><td><code>targets - 1</code> 是删除一个样本吗？</td><td>不是。它逐元素把真实物品 id 转成输出列下标。</td></tr>
+        <tr><td><code>topk(20)[1]</code> 返回原始物品 id 吗？</td><td>直接返回输出列下标；在这里，原始物品 id 等于列下标加 1。</td></tr>
+        <tr><td><code>loss.backward()</code> 更新模型吗？</td><td>不更新。它计算梯度；<code>optimizer.step()</code> 才更新参数。</td></tr>
+        <tr><td>Hit@20 高就代表排序一定好？</td><td>不一定。正确物品总在第 20 名附近时，Hit 仍可能高，但 MRR 较低。</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>16. 和会话意图研究的关系</h2>
+    <p>阶段 8 建模“当前 session 意图”，阶段 9 决定怎样奖励这种建模。原版 SR-GNN 用单一正确下一物品做交叉熵监督，再用 Hit@20 和 MRR@20 衡量排名效果。</p>
+    <p>以后研究多意图会话时可以进一步追问：一条 session 是否只有一个合理的下一步？只优化一个 target 会不会忽略替代兴趣？Hit 与 MRR 是否足以评价多个合理推荐？这些问题都建立在你已经读懂当前训练和评估闭环之上。</p>
+  </section>
+
+  <section>
+    <h2>17. 小测验</h2>
+    <div class="quiz" data-quiz><p><strong>问题 1：</strong><code>scores</code> 的第 0 列对应哪个原始物品 id？</p><button data-correct="true">物品 id 1</button><button data-correct="false">padding 物品 id 0</button><button data-correct="false">最后一个物品 id</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 2：</strong>真实物品 id 是 <code>7</code> 时，传给交叉熵的类别下标应为？</p><button data-correct="false">7</button><button data-correct="true">6</button><button data-correct="false">8</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 3：</strong>哪一行真正根据梯度更新参数？</p><button data-correct="false"><code>loss.backward()</code></button><button data-correct="true"><code>model.optimizer.step()</code></button><button data-correct="false"><code>model.eval()</code></button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 4：</strong>正确物品在推荐列表第 3 名时，本样本的 MRR 值是多少？</p><button data-correct="false">1</button><button data-correct="true">1/3</button><button data-correct="false">3</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 5：</strong>Hit@20 主要衡量什么？</p><button data-correct="true">真实物品是否进入前 20 个推荐</button><button data-correct="false">真实物品 embedding 的长度</button><button data-correct="false">attention 权重之和是否为 20</button><p class="feedback" data-feedback></p></div>
+    <div class="card note"><p><strong>学完本页后，请不用看答案回答：</strong></p><ol class="checkpoint"><li>为什么 <code>scores</code> 的列下标与原始物品 id 相差 1？</li><li><code>CrossEntropyLoss(scores, targets - 1)</code> 的两项输入分别是什么？</li><li><code>backward()</code> 和 <code>step()</code> 的职责有什么区别？</li><li>Hit@20 与 MRR@20 分别关心什么？</li></ol></div>
+  </section>
+
+  <section>
+    <h2>参考</h2>
+    <ul>
+      <li><a href="../reference/sr-gnn-code-learning-map.html">SR-GNN 代码学习地图</a></li>
+      <li><a href="./0004-stage-8-compute-scores-session-representation.html">上一课：阶段 8 compute_scores() 会话表示</a></li>
+      <li><a href="https://pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html">PyTorch CrossEntropyLoss 文档</a></li>
+      <li><a href="https://ojs.aaai.org/index.php/AAAI/article/view/3804">SR-GNN AAAI 官方论文页</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

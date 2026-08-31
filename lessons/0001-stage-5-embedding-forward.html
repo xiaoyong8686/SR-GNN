@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 5：Embedding 与模型 forward</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 5</p>
+    <h1>Embedding 与模型 forward</h1>
+    <p class="subtitle">
+      本课详细学习 <code>items</code> 和 <code>A</code> 如何从 <code>get_slice()</code> 进入模型：先转成 PyTorch Tensor，再通过 <code>nn.Embedding</code> 把物品编号变成向量，最后交给 GNN 得到节点表示 <code>hidden</code>。
+    </p>
+  </section>
+
+  <section>
+    <h2>1. 本阶段对应的代码位置</h2>
+    <p>阶段 5 主要对应 <code>pytorch_code/model.py</code>。先把代码位置固定下来，后面读每一行时才知道自己在哪里。</p>
+    <table class="code-map">
+      <thead>
+        <tr>
+          <th>代码文件与行号</th>
+          <th>代码内容</th>
+          <th>本阶段学习重点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>model.py</code> 第 56–64 行</td>
+          <td><code>SessionGraph.__init__()</code> 中定义 <code>embedding</code> 和 <code>gnn</code></td>
+          <td>模型提前准备两件工具：物品向量表 <code>nn.Embedding</code> 和图神经网络 <code>GNN</code>。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 111–120 行</td>
+          <td>外层函数 <code>forward(model, i, data)</code></td>
+          <td>从 <code>Data</code> 中取当前 batch，把 <code>items/A/mask/alias_inputs</code> 转成 Tensor，并调用模型。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 91–94 行</td>
+          <td>模型内部方法 <code>SessionGraph.forward(self, inputs, A)</code></td>
+          <td>执行 <code>embedding</code> 和 <code>gnn</code>，得到 GNN 后的节点表示 <code>hidden</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card note">
+      <p><strong>本课边界：</strong>阶段 5 讲到 <code>hidden = self.gnn(A, hidden)</code> 这一行的高层含义为止。GNN 内部怎么用入边/出边和门控更新节点，是阶段 6 的内容。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 前置回顾：阶段 4 给阶段 5 准备了什么？</h2>
+    <p>上一阶段 <code>Data.get_slice(i)</code> 会返回五个东西：</p>
+    <pre><code>alias_inputs, A, items, mask, targets = data.get_slice(i)</code></pre>
+    <p>阶段 5 重点使用其中两个：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>变量</th>
+          <th>来自哪里</th>
+          <th>当前含义</th>
+          <th>阶段 5 中的用途</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>items</code></td>
+          <td><code>Data.get_slice()</code></td>
+          <td>当前 batch 中每条 session 图的节点物品编号列表</td>
+          <td>送入 <code>nn.Embedding</code>，把 item id 查成向量</td>
+        </tr>
+        <tr>
+          <td><code>A</code></td>
+          <td><code>Data.get_slice()</code></td>
+          <td>当前 batch 中每条 session 图的入边/出边邻接矩阵</td>
+          <td>送入 <code>GNN</code>，告诉模型节点之间如何连接</td>
+        </tr>
+        <tr>
+          <td><code>alias_inputs</code></td>
+          <td><code>Data.get_slice()</code></td>
+          <td>原始 session 序列位置到图节点位置的映射</td>
+          <td>阶段 7 使用；本课只看到它被转成 Tensor</td>
+        </tr>
+        <tr>
+          <td><code>mask</code></td>
+          <td><code>Data.__init__()</code> / <code>get_slice()</code></td>
+          <td>标记真实点击位置和 padding 位置</td>
+          <td>阶段 8 计算 session 表示时使用</td>
+        </tr>
+        <tr>
+          <td><code>targets</code></td>
+          <td>pickle 数据 / <code>get_slice()</code></td>
+          <td>每条样本要预测的下一个物品</td>
+          <td>训练 loss 和评估时使用</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>你现在只要盯住这条主线：</p>
+    <pre><code>items + A
+→ 转成 PyTorch Tensor
+→ items 经过 embedding 变成 hidden
+→ hidden 和 A 进入 GNN
+→ 输出新的 hidden</code></pre>
+  </section>
+
+  <section>
+    <h2>3. 小例子：当前 batch 假设长这样</h2>
+    <p>为了让后面的代码不抽象，我们固定一个小 batch。假设当前 batch 有两条 session：</p>
+    <pre><code>session 1: [1, 2, 3, 2]
+session 2: [2, 3, 0, 0]</code></pre>
+    <p>上一阶段构图后，可能得到：</p>
+    <pre><code>items = [
+  [1, 2, 3],
+  [0, 2, 3]
+]
+
+A.shape = [2, 3, 6]
+mask = [
+  [1, 1, 1, 1],
+  [1, 1, 0, 0]
+]</code></pre>
+    <p>这里的 <code>items</code> 不是原始点击序列，而是每条 session 图中的节点列表：</p>
+    <ul>
+      <li><code>[1, 2, 3]</code>：第一条 session 图的节点。</li>
+      <li><code>[0, 2, 3]</code>：第二条 session 图的节点，其中 <code>0</code> 是 padding 占位节点。</li>
+    </ul>
+    <p>如果用符号表示：</p>
+    <div class="formula">
+      <p><span class="shape">B = 2</span> batch 中有 2 条 session</p>
+      <p><span class="shape">M = 3</span> 每条 session 图补齐到 3 个节点</p>
+      <p><span class="shape">H = hidden_size</span> 每个物品向量的维度，默认 100</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>4. 模型初始化：为什么模型里有 embedding 和 GNN？</h2>
+    <p>先看 <code>model.py</code> 第 56–64 行：</p>
+    <pre><code>class SessionGraph(Module):
+    def __init__(self, opt, n_node):
+        super(SessionGraph, self).__init__()
+        self.hidden_size = opt.hiddenSize
+        self.n_node = n_node
+        self.batch_size = opt.batchSize
+        self.nonhybrid = opt.nonhybrid
+        self.embedding = nn.Embedding(self.n_node, self.hidden_size)
+        self.gnn = GNN(self.hidden_size, step=opt.step)</code></pre>
+
+    <div class="line-walk">
+      <div class="row">
+        <div class="code-cell">self.hidden_size = opt.hiddenSize</div>
+        <div class="explain-cell"><p>保存向量维度。默认 <code>hiddenSize=100</code>，表示每个物品会被表示成 100 维向量。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">self.n_node = n_node</div>
+        <div class="explain-cell"><p>保存物品编号总范围。它决定 embedding 表有多少行。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">self.embedding = nn.Embedding(...)</div>
+        <div class="explain-cell"><p>创建一张可学习的查表：输入物品编号，输出对应物品向量。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">self.gnn = GNN(...)</div>
+        <div class="explain-cell"><p>创建 GNN 模块。后面它会利用邻接矩阵 <code>A</code>，让节点向量融合会话图结构信息。</p></div>
+      </div>
+    </div>
+
+    <div class="card success">
+      <p><strong>一句话：</strong><code>embedding</code> 负责“编号 → 向量”；<code>gnn</code> 负责“孤立节点向量 → 带会话图上下文的节点向量”。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. 外层 <code>forward(model, i, data)</code>：先把 batch 准备好</h2>
+    <p>这一段位于 <code>model.py</code> 第 111–120 行。它不是模型类里面的方法，而是一个普通函数，负责训练/测试时准备当前 batch。</p>
+    <pre><code>def forward(model, i, data):
+    alias_inputs, A, items, mask, targets = data.get_slice(i)
+    alias_inputs = trans_to_cuda(torch.Tensor(alias_inputs).long())
+    items = trans_to_cuda(torch.Tensor(items).long())
+    A = trans_to_cuda(torch.Tensor(A).float())
+    mask = trans_to_cuda(torch.Tensor(mask).long())
+    hidden = model(items, A)
+    get = lambda i: hidden[i][alias_inputs[i]]
+    seq_hidden = torch.stack([get(i) for i in torch.arange(len(alias_inputs)).long()])
+    return targets, model.compute_scores(seq_hidden, mask)</code></pre>
+    <p>阶段 5 只讲到 <code>hidden = model(items, A)</code>。后面的 <code>get</code>、<code>seq_hidden</code> 属于阶段 7。</p>
+
+    <h3>5.1 第 1 行：从 Data 中取当前 batch</h3>
+    <pre><code>alias_inputs, A, items, mask, targets = data.get_slice(i)</code></pre>
+    <p><code>i</code> 是当前 batch 的样本下标，例如：</p>
+    <pre><code>i = array([0, 1])</code></pre>
+    <p>调用 <code>data.get_slice(i)</code> 后，程序会取出第 0、1 条样本，并为它们构造会话图。此时返回的 <code>items</code>、<code>A</code> 等通常还是 Python list 或 NumPy 数据，还不是 PyTorch Tensor。</p>
+
+    <h3>5.2 为什么要转成 Tensor？</h3>
+    <p>PyTorch 模型不能直接拿普通 Python list 做神经网络计算。它需要 Tensor。Tensor 可以理解成 PyTorch 里的“可计算数组”。</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>代码</th>
+          <th>为什么这样转</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>alias_inputs.long()</code></td>
+          <td>后面要用它当索引，从 <code>hidden</code> 里取节点向量，所以用整数类型。</td>
+        </tr>
+        <tr>
+          <td><code>items.long()</code></td>
+          <td><code>items</code> 是物品编号，要作为 <code>nn.Embedding</code> 的查表索引，所以必须是整数类型。</td>
+        </tr>
+        <tr>
+          <td><code>A.float()</code></td>
+          <td><code>A</code> 是邻接矩阵，里面可能有 <code>0.5</code> 这样的归一化权重，并且要参与矩阵乘法，所以用浮点类型。</td>
+        </tr>
+        <tr>
+          <td><code>mask.long()</code></td>
+          <td><code>mask</code> 标记真实位置与 padding 位置，后面会参与索引和计算。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>5.3 <code>trans_to_cuda(...)</code> 是什么？</h3>
+    <pre><code>def trans_to_cuda(variable):
+    if torch.cuda.is_available():
+        return variable.cuda()
+    else:
+        return variable</code></pre>
+    <p>这只是一个小工具：如果当前电脑有 GPU，就把 Tensor 放到 GPU；如果没有，就保持在 CPU。它不改变变量含义，只改变计算设备。</p>
+
+    <h3>5.4 <code>hidden = model(items, A)</code> 为什么会调用模型 forward？</h3>
+    <pre><code>hidden = model(items, A)</code></pre>
+    <p>这里容易让新手困惑：代码没有写 <code>model.forward(items, A)</code>，为什么会进入 <code>forward</code>？</p>
+    <p>原因是 <code>SessionGraph</code> 继承了 PyTorch 的 <code>nn.Module</code>。在 PyTorch 中，模型对象可以像函数一样被调用：</p>
+    <pre><code>model(items, A)</code></pre>
+    <p>这会自动触发模型内部的：</p>
+    <pre><code>SessionGraph.forward(self, inputs, A)</code></pre>
+    <p>所以你可以把这行翻译成：</p>
+    <pre><code>把 items 和 A 送进 SessionGraph 模型，得到图节点表示 hidden。</code></pre>
+  </section>
+
+  <section>
+    <h2>6. 模型内部 <code>SessionGraph.forward()</code>：逐行拆解</h2>
+    <p>现在进入 <code>model.py</code> 第 91–94 行：</p>
+    <pre><code>def forward(self, inputs, A):
+    hidden = self.embedding(inputs)
+    hidden = self.gnn(A, hidden)
+    return hidden</code></pre>
+
+    <div class="card warn">
+      <p><strong>变量名提醒：</strong>这里的参数叫 <code>inputs</code>，但它实际接收的是外层传入的 <code>items</code>。所以在这一小段里，你可以把 <code>inputs</code> 暂时理解成 <code>items</code>。</p>
+    </div>
+
+    <div class="line-walk">
+      <div class="row">
+        <div class="code-cell">def forward(self, inputs, A):</div>
+        <div class="explain-cell"><p>定义模型前向传播。<code>inputs</code> 是当前 batch 的图节点物品编号；<code>A</code> 是对应的会话图邻接矩阵。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">hidden = self.embedding(inputs)</div>
+        <div class="explain-cell"><p>把物品编号查成物品向量。执行后，<code>hidden</code> 从二维编号表变成三维向量表。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">hidden = self.gnn(A, hidden)</div>
+        <div class="explain-cell"><p>把会话图 <code>A</code> 和节点向量 <code>hidden</code> 送入 GNN，让节点吸收邻居信息。变量名仍叫 <code>hidden</code>，但内容已经更新。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell">return hidden</div>
+        <div class="explain-cell"><p>返回 GNN 后的节点表示。后续会用 <code>alias_inputs</code> 把它恢复成原始 session 顺序。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>7. 重点细讲：<code>self.embedding(inputs)</code> 到底做了什么？</h2>
+    <p>先想象 embedding 表是一本“物品向量字典”。</p>
+    <p>如果：</p>
+    <pre><code>self.n_node = 310
+self.hidden_size = 4</code></pre>
+    <p>为了例子简单，我们把 <code>hidden_size</code> 假设成 4，而不是默认的 100。embedding 表可以想象成：</p>
+    <pre><code>embedding.weight[0] = [ 0.01,  0.02, -0.01,  0.00]   # padding 0 的向量
+embedding.weight[1] = [ 0.10, -0.20,  0.30,  0.40]   # item 1 的向量
+embedding.weight[2] = [-0.11,  0.25,  0.08, -0.06]   # item 2 的向量
+embedding.weight[3] = [ 0.07,  0.03, -0.15,  0.22]   # item 3 的向量
+...</code></pre>
+    <p>现在输入是：</p>
+    <pre><code>inputs = [
+  [1, 2, 3],
+  [0, 2, 3]
+]</code></pre>
+    <p>执行：</p>
+    <pre><code>hidden = self.embedding(inputs)</code></pre>
+    <p>结果可以理解成：</p>
+    <pre><code>hidden[0] = [
+  embedding.weight[1],
+  embedding.weight[2],
+  embedding.weight[3]
+]
+
+hidden[1] = [
+  embedding.weight[0],
+  embedding.weight[2],
+  embedding.weight[3]
+]</code></pre>
+    <p>也就是说，<code>embedding</code> 没有改变节点数量，只是把每个节点编号替换成对应的向量。</p>
+    <div class="card note">
+      <p><strong>对新手很重要：</strong><code>1</code>、<code>2</code>、<code>3</code> 原本只是编号；经过 embedding 后，它们变成模型可以学习、可以计算相似性、可以参与矩阵运算的向量。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>8. 形状变化：从编号矩阵到节点向量矩阵</h2>
+    <p>继续用：</p>
+    <pre><code>inputs/items = [
+  [1, 2, 3],
+  [0, 2, 3]
+]</code></pre>
+    <p>它的形状是：</p>
+    <pre><code>items.shape = [2, 3]</code></pre>
+    <p>意思是：</p>
+    <ul>
+      <li><code>2</code>：当前 batch 有 2 条 session 图。</li>
+      <li><code>3</code>：每条 session 图有 3 个节点位置。</li>
+    </ul>
+    <p>如果 <code>hidden_size = 100</code>，执行 embedding 后：</p>
+    <pre><code>hidden = self.embedding(inputs)
+hidden.shape = [2, 3, 100]</code></pre>
+    <p>意思是：</p>
+    <ul>
+      <li><code>2</code>：仍然是 2 条 session 图。</li>
+      <li><code>3</code>：每条图仍然是 3 个节点位置。</li>
+      <li><code>100</code>：每个节点现在有一个 100 维向量。</li>
+    </ul>
+    <div class="formula">
+      <p><strong>形状公式：</strong></p>
+      <p><span class="shape">items: [B, M]</span> → <span class="shape">embedding</span> → <span class="shape">hidden: [B, M, H]</span></p>
+    </div>
+  </section>
+
+  <section>
+    <h2>9. 重点细讲：<code>self.gnn(A, hidden)</code> 在本阶段先怎么理解？</h2>
+    <p>代码是：</p>
+    <pre><code>hidden = self.gnn(A, hidden)</code></pre>
+    <p>这行里有两个输入：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>输入</th>
+          <th>形状</th>
+          <th>作用</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>A</code></td>
+          <td><code>[B, M, 2M]</code></td>
+          <td>告诉 GNN 当前 session 图里节点之间如何连接，包含入边和出边信息。</td>
+        </tr>
+        <tr>
+          <td><code>hidden</code></td>
+          <td><code>[B, M, H]</code></td>
+          <td>每个图节点当前的向量表示，刚刚由 embedding 查表得到。</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>GNN 的高层作用是：</p>
+    <pre><code>让每个节点根据 A 中记录的邻接关系，
+接收相邻节点的信息，
+更新自己的 hidden 表示。</code></pre>
+    <p>执行前后：</p>
+    <pre><code>GNN 前 hidden.shape = [B, M, H]
+GNN 后 hidden.shape = [B, M, H]</code></pre>
+    <p>形状不变，但语义改变：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>阶段</th>
+          <th><code>hidden</code> 的含义</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>刚经过 embedding</td>
+          <td>每个节点主要表示“这个物品是谁”。它还比较像全局物品向量。</td>
+        </tr>
+        <tr>
+          <td>经过 GNN 后</td>
+          <td>每个节点融合了当前 session 图中的点击转移关系，更像“当前会话上下文中的物品表示”。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card warn">
+      <p><strong>为什么变量名都叫 <code>hidden</code>？</strong>这是一种覆盖写法。第一行的 <code>hidden</code> 是 embedding 后的节点向量；第二行执行后，同名变量被更新为 GNN 后的节点向量。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>10. 阶段 5 总流程图</h2>
+    <pre><code>data.get_slice(i)
+    ↓
+items: [B, M]          A: [B, M, 2M]
+    ↓                  ↓
+items.long()           A.float()
+    ↓                  ↓
+model(items, A)
+    ↓
+SessionGraph.forward(inputs=items, A)
+    ↓
+self.embedding(inputs)
+    ↓
+hidden: [B, M, H]
+    ↓
+self.gnn(A, hidden)
+    ↓
+hidden: [B, M, H]  # 形状不变，语义变成带图上下文的节点表示</code></pre>
+    <p>你可以把阶段 5 记成一句话：</p>
+    <div class="card success">
+      <p><strong>阶段 5 = 把 session 图的节点编号变成节点向量，再用 GNN 让节点向量吸收会话图结构信息。</strong></p>
+    </div>
+  </section>
+
+  <section>
+    <h2>11. 容易混淆点整理</h2>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>容易混的点</th>
+          <th>正确理解</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>inputs</code> 是不是原始 session？</td>
+          <td>不是。在 <code>SessionGraph.forward()</code> 里，<code>inputs</code> 实际是外层传入的 <code>items</code>，即图节点物品编号列表。</td>
+        </tr>
+        <tr>
+          <td><code>items</code> 为什么要 <code>long()</code>？</td>
+          <td>因为它要作为 embedding 查表索引，索引必须是整数类型。</td>
+        </tr>
+        <tr>
+          <td><code>A</code> 为什么要 <code>float()</code>？</td>
+          <td>因为邻接矩阵中有归一化权重，并且后面要做矩阵乘法。</td>
+        </tr>
+        <tr>
+          <td><code>0</code> padding 会不会也有 embedding？</td>
+          <td>会。<code>embedding.weight[0]</code> 存在，但后面会用 mask 和候选物品过滤避免把 padding 当作真实推荐目标。</td>
+        </tr>
+        <tr>
+          <td>GNN 前后 <code>hidden</code> 形状为什么一样？</td>
+          <td>GNN 更新的是每个节点的向量内容，不改变 batch 数、节点数和 hidden 维度。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>12. 和会话意图研究的关系</h2>
+    <p>你的长期目标是研究会话推荐中的会话意图。阶段 5 还没有显式产生 intent，但它非常关键，因为后面的意图表示都是基于这里的 <code>hidden</code>。</p>
+    <p>直觉上：</p>
+    <ul>
+      <li>embedding 后的 <code>hidden</code>：更像“物品本身的表示”。</li>
+      <li>GNN 后的 <code>hidden</code>：更像“物品在当前会话图上下文中的表示”。</li>
+    </ul>
+    <p>后面 SR-GNN 会用 GNN 后的 <code>hidden</code> 构造：</p>
+    <ul>
+      <li><code>ht</code>：最后点击物品表示，可作为局部/当前意图线索。</li>
+      <li><code>alpha</code>：attention 权重，表示历史点击中哪些位置更重要。</li>
+      <li><code>a</code>：全局 session 表示，是后面预测下一个 item 的核心表示。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>13. 小测验</h2>
+    <div class="quiz" data-quiz>
+      <p><strong>问题 1：</strong><code>model(items, A)</code> 实际会调用哪里？</p>
+      <button data-correct="false">Data.get_slice</button>
+      <button data-correct="true">SessionGraph.forward</button>
+      <button data-correct="false">CrossEntropyLoss</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 2：</strong><code>items</code> 为什么要转成 <code>long</code>？</p>
+      <button data-correct="false">因为要归一化</button>
+      <button data-correct="true">因为要当索引</button>
+      <button data-correct="false">因为要算小数</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 3：</strong><code>items: [B,M]</code> 经过 <code>self.embedding(items)</code> 后变成什么？</p>
+      <button data-correct="false">[B,H]</button>
+      <button data-correct="true">[B,M,H]</button>
+      <button data-correct="false">[B,M,2M]</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 4：</strong>GNN 后的 <code>hidden</code> 和 embedding 后的 <code>hidden</code> 最大区别是什么？</p>
+      <button data-correct="false">编号更多</button>
+      <button data-correct="false">长度更短</button>
+      <button data-correct="true">融合图信息</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="card note">
+      <p><strong>学完本页后，请尝试不用看答案回答：</strong></p>
+      <ol class="checkpoint">
+        <li>阶段 5 对应 <code>model.py</code> 哪几段代码？</li>
+        <li><code>items</code> 和 <code>A</code> 分别是什么？</li>
+        <li><code>nn.Embedding</code> 可以理解成什么？</li>
+        <li><code>hidden = self.embedding(inputs)</code> 前后形状如何变化？</li>
+        <li><code>hidden = self.gnn(A, hidden)</code> 前后形状和含义如何变化？</li>
+      </ol>
+      <p>如果有任何一个答不上来，直接问我，我们继续用小例子拆。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>参考</h2>
+    <ul>
+      <li><a href="../reference/sr-gnn-code-learning-map.html">SR-GNN 代码学习地图</a></li>
+      <li><a href="https://ojs.aaai.org/index.php/AAAI/article/view/3804">SR-GNN AAAI 官方论文页</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

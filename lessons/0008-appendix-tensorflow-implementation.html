@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>附录：TensorFlow 版 SR-GNN 对照</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 附录</p>
+    <h1>TensorFlow 版实现：它和 PyTorch 主线是什么关系？</h1>
+    <p class="subtitle">仓库中的 <code>tensorflow_code/</code> 是独立的 TensorFlow 1.x 实现，不是 PyTorch 代码遗漏。它复用了同一份预处理数据，但搭建、训练和图传播的写法不同。</p>
+  </section>
+  <section>
+    <h2>1. 先划清范围</h2>
+    <table class="code-map">
+      <thead><tr><th>目录</th><th>用途</th><th>当前学习主线</th></tr></thead>
+      <tbody>
+        <tr><td><code>pytorch_code/</code></td><td>PyTorch 版 SR-GNN</td><td>阶段 1–10 已围绕这一版讲解。</td></tr>
+        <tr><td><code>tensorflow_code/</code></td><td>TensorFlow 1.x 版，实现 GGNN，并预留 GAT / GCN 选择</td><td>作为对照，不应与 PyTorch 文件混用。</td></tr>
+        <tr><td><code>datasets/preprocess.py</code></td><td>生成共同使用的数据文件</td><td>阶段 11。</td></tr>
+      </tbody>
+    </table>
+    <div class="card warn"><p><strong>重要：</strong>不要从 PyTorch 的 <code>main.py</code> 导入 TensorFlow 的 <code>model.py</code>，也不要混用两套 <code>Data</code>。它们变量名相似，但运行机制不同。</p></div>
+  </section>
+  <section>
+    <h2>2. 最大差异：动态图与静态计算图</h2>
+    <table class="term-table">
+      <thead><tr><th>PyTorch 版</th><th>TensorFlow 1.x 版</th></tr></thead>
+      <tbody>
+        <tr><td>调用 <code>forward()</code> 时即时计算。</td><td>先创建 placeholder、变量和计算图，再用 <code>Session.run()</code> 执行。</td></tr>
+        <tr><td>张量直接作为函数参数传入。</td><td>placeholder 是图上的输入占位符，运行时通过 <code>feed_dict</code> 喂数据。</td></tr>
+        <tr><td><code>loss.backward(); optimizer.step()</code></td><td><code>optimizer.minimize(loss)</code> 在图中定义更新，运行 fetch 时执行。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section>
+    <h2>3. TensorFlow 的输入占位符</h2>
+    <pre><code>self.mask = tf.placeholder(dtype=tf.float32)
+self.alias = tf.placeholder(dtype=tf.int32)
+self.item = tf.placeholder(dtype=tf.int32)
+self.tar = tf.placeholder(dtype=tf.int32)</code></pre>
+    <p>它们分别对应 PyTorch 主线中的 <code>mask</code>、<code>alias_inputs</code>、<code>items</code>、<code>targets</code>。不同之处是：TensorFlow 先声明“这里将来会放什么”，而不是立即拿到真实 Tensor。</p>
+    <p>实际数据在 <code>run()</code> 中通过：</p>
+    <pre><code>self.sess.run(fetches, feed_dict={
+    self.tar: tar,
+    self.item: item,
+    self.adj_in: adj_in,
+    self.adj_out: adj_out,
+    self.alias: alias,
+    self.mask: mask
+})</code></pre>
+    <p>送进计算图。</p>
+  </section>
+  <section>
+    <h2>4. 会话表示的数学思想仍相同</h2>
+    <p><code>tensorflow_code/model.py</code> 第 31–61 行与 PyTorch 的 <code>compute_scores()</code> 对应。变量名虽然不同，但核心仍是：</p>
+    <pre><code>最后真实点击 last_h
+→ 通过 alias 恢复点击顺序 seq_h
+→ attention 系数 coef
+→ 全局表示 ma
+→ 可选地拼接 last 与 ma
+→ 与 embedding[1:] 打分
+→ 交叉熵 labels = tar - 1</code></pre>
+    <table class="term-table">
+      <thead><tr><th>PyTorch</th><th>TensorFlow</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>ht</code></td><td><code>last_h</code></td><td>最后真实点击的表示。</td></tr>
+        <tr><td><code>seq_hidden</code></td><td><code>seq_h</code></td><td>按原始点击顺序的表示。</td></tr>
+        <tr><td><code>alpha</code></td><td><code>coef</code></td><td>历史点击位置的 attention 分数。</td></tr>
+        <tr><td><code>a</code></td><td><code>ma</code></td><td>全局会话表示。</td></tr>
+        <tr><td><code>scores</code></td><td><code>logits</code></td><td>所有候选物品的预测分数。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section>
+    <h2>5. GGNN 图传播如何写？</h2>
+    <p>TensorFlow 的 <code>GGNN.ggnn()</code> 先查 embedding，再以入边和出边邻接矩阵聚合消息：</p>
+    <pre><code>fin_state = tf.nn.embedding_lookup(self.embedding, self.item)
+...
+av = tf.concat([
+    tf.matmul(self.adj_in, fin_state_in),
+    tf.matmul(self.adj_out, fin_state_out)
+], axis=-1)</code></pre>
+    <p>然后它把每个节点的聚合消息 <code>av</code> 与旧状态送入 TensorFlow 的 <code>GRUCell</code>，循环 <code>step</code> 次。这与 PyTorch 版手写的 <code>GNNCell()</code> 目标相同：用图邻居信息更新节点表示。</p>
+  </section>
+  <section>
+    <h2>6. 训练与评估代码的对照</h2>
+    <table class="term-table">
+      <thead><tr><th>PyTorch</th><th>TensorFlow 1.x</th></tr></thead>
+      <tbody>
+        <tr><td><code>loss = CrossEntropyLoss(scores, targets - 1)</code></td><td><code>sparse_softmax_cross_entropy_with_logits(labels=tar - 1, logits=logits)</code></td></tr>
+        <tr><td><code>loss.backward(); optimizer.step()</code></td><td><code>model.run([model.opt, model.loss_train, ...])</code></td></tr>
+        <tr><td><code>scores.topk(20)[1]</code></td><td><code>np.argsort(scores, 1)[:, -20:]</code></td></tr>
+      </tbody>
+    </table>
+    <p>两套实现都以原始物品 id 减 1 作为分类标签，因为 padding id 0 都被从候选物品表排除了。</p>
+  </section>
+  <section>
+    <h2>7. TensorFlow 的 utils 为什么多出 GAT 分支？</h2>
+    <p><code>tensorflow_code/utils.py</code> 的 <code>Data.get_slice()</code> 根据 <code>method</code> 构造不同形式的邻接信息：</p>
+    <pre><code>--method ggnn  # 入/出归一化邻接矩阵
+--method gat   # 含自环，非边位置填 -1e9 的 attention mask</code></pre>
+    <p>但当前 <code>tensorflow_code/model.py</code> 实际只定义了 <code>GGNN</code>。因此 <code>gat/gcn</code> 是未完整接入的实验入口，不是 PyTorch 主线要运行的功能。</p>
+  </section>
+  <section>
+    <h2>8. 如何看待这一目录？</h2>
+    <p>当你研究 SR-GNN 的思想时，优先使用已学完的 PyTorch 版：代码更集中，且与九个阶段一一衔接。TensorFlow 版的价值在于对照实现策略：同一模型思想可用不同框架表达。</p>
+    <p>它依赖 TensorFlow 1.x 的 placeholder、Session 和旧版 API，在现代环境中直接运行可能需要兼容设置。除非你要复现这套旧实现或比较两种框架，否则不必把它混入当前改模型的工作。</p>
+  </section>
+  <section>
+    <h2>9. 小测验</h2>
+    <div class="quiz" data-quiz><p><strong>问题 1：</strong>TensorFlow 版的 <code>placeholder</code> 主要做什么？</p><button data-correct="true">预先声明计算图的输入，运行时由 feed_dict 提供真实数据</button><button data-correct="false">保存训练好的 embedding</button><button data-correct="false">自动计算 Hit@20</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 2：</strong>TensorFlow 中的 <code>coef</code> 与 PyTorch 中哪个变量对应？</p><button data-correct="true"><code>alpha</code></button><button data-correct="false"><code>targets</code></button><button data-correct="false"><code>n_node</code></button><p class="feedback" data-feedback></p></div>
+  </section>
+  <section><h2>参考</h2><ul><li><a href="../tensorflow_code/main.py">TensorFlow main.py</a></li><li><a href="../tensorflow_code/model.py">TensorFlow model.py</a></li><li><a href="../tensorflow_code/utils.py">TensorFlow utils.py</a></li><li><a href="./0002-stage-6-gnn-cell.html">PyTorch 阶段 6：GNNCell</a></li></ul></section>
+</main>
+</body>
+</html>

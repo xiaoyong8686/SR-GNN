@@ -1,0 +1,651 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 8：compute_scores() 会话表示</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 8</p>
+    <h1>compute_scores() 会话表示</h1>
+    <p class="subtitle">
+      本课学习 <code>compute_scores()</code> 如何把按原始点击顺序排列的 <code>seq_hidden</code>，变成一个可以预测下一个物品的 session 表示，并进一步算出所有候选物品的分数。
+    </p>
+  </section>
+
+  <section>
+    <h2>1. 本阶段对应的代码位置</h2>
+    <p>阶段 8 是 SR-GNN 从“每个点击位置的表示”走向“整条会话表示”的关键阶段。它直接对应论文里的 local preference、global preference 和 hybrid preference。</p>
+    <table class="code-map">
+      <thead>
+        <tr>
+          <th>代码文件与行号</th>
+          <th>代码内容</th>
+          <th>本阶段学习重点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>model.py</code> 第 94 行</td>
+          <td><code>def compute_scores(self, hidden, mask):</code></td>
+          <td>这里的 <code>hidden</code> 已经不是图节点顺序，而是上一阶段得到的 <code>seq_hidden</code>。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 95 行</td>
+          <td><code>ht = hidden[..., torch.sum(mask, 1) - 1]</code></td>
+          <td>取每条 session 最后一个真实点击位置的向量，作为局部会话表示。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 96–99 行</td>
+          <td><code>q1</code>、<code>q2</code>、<code>alpha</code>、<code>a</code></td>
+          <td>用最后点击 <code>ht</code> 去看历史点击，计算 attention 权重，再聚合成全局会话表示。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 100–101 行</td>
+          <td><code>linear_transform(torch.cat([a, ht], 1))</code></td>
+          <td>hybrid 模式下，把全局表示和局部表示合并。</td>
+        </tr>
+        <tr>
+          <td><code>model.py</code> 第 102–104 行</td>
+          <td><code>b = embedding.weight[1:]</code>，<code>scores = torch.matmul(...)</code></td>
+          <td>用 session 表示和所有候选物品 embedding 做匹配，得到推荐分数。</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card note">
+      <p><strong>本课边界：</strong>阶段 8 主要讲 session 表示和候选物品打分。<code>CrossEntropyLoss</code>、<code>topk(20)</code>、Hit@20、MRR@20 会放到阶段 9 详细讲。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 先把输入变量站稳</h2>
+    <p>上一阶段最后执行的是：</p>
+    <pre><code>seq_hidden = torch.stack([get(i) for i in torch.arange(len(alias_inputs)).long()])
+return targets, model.compute_scores(seq_hidden, mask)</code></pre>
+    <p>所以进入 <code>compute_scores()</code> 的两个输入是：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>变量</th>
+          <th>形状</th>
+          <th>含义</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>hidden</code></td>
+          <td><code>[B, L, H]</code></td>
+          <td>按原始 session 点击顺序排列的每个位置表示。为了沿用原代码命名，函数参数仍叫 <code>hidden</code>。</td>
+        </tr>
+        <tr>
+          <td><code>mask</code></td>
+          <td><code>[B, L]</code></td>
+          <td>真实点击位置是 <code>1</code>，padding 位置是 <code>0</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>为了让后面的维度不飘，我们固定一个极小 batch：</p>
+    <pre><code>session 1 = [1, 2, 3, 2]
+session 2 = [2, 3, 0, 0]
+
+mask = [
+  [1, 1, 1, 1],
+  [1, 1, 0, 0]
+]</code></pre>
+    <div class="formula">
+      <p><span class="shape">B = 2</span> 当前 batch 有 2 条 session</p>
+      <p><span class="shape">L = 4</span> 每条 session padding 后长度是 4</p>
+      <p><span class="shape">H = 100</span> 每个位置向量维度</p>
+    </div>
+    <p>那么：</p>
+    <pre><code>hidden.shape = [2, 4, 100]
+mask.shape   = [2, 4]</code></pre>
+  </section>
+
+  <section>
+    <h2>3. <code>compute_scores()</code> 的整体目标</h2>
+    <p>它做的事情可以分成四步：</p>
+    <pre><code>seq_hidden + mask
+    ↓
+取最后真实点击 ht
+    ↓
+用 ht 对所有历史点击做 attention，得到全局表示 a
+    ↓
+可选：把 a 和 ht 合成 hybrid session 表示
+    ↓
+和所有候选物品 embedding 做矩阵乘法，得到 scores</code></pre>
+    <p>直觉上，SR-GNN 同时看两类信息：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>表示</th>
+          <th>来自哪里</th>
+          <th>像在回答什么问题</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>局部表示 <code>ht</code></td>
+          <td>最后一个真实点击</td>
+          <td>用户现在最接近什么？</td>
+        </tr>
+        <tr>
+          <td>全局表示 <code>a</code></td>
+          <td>整条 session 的 attention 加权和</td>
+          <td>整段行为整体表达了什么兴趣？</td>
+        </tr>
+        <tr>
+          <td>hybrid 表示</td>
+          <td><code>[a, ht]</code> 再过一层线性变换</td>
+          <td>同时考虑整体兴趣和最后意图，应该推荐什么？</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>4. 第一步：取最后真实点击 <code>ht</code></h2>
+    <p>看 <code>model.py</code> 第 95 行：</p>
+    <pre><code>ht = hidden[torch.arange(mask.shape[0]).long(), torch.sum(mask, 1) - 1]</code></pre>
+    <p>这行是高级索引。先拆开看。</p>
+    <div class="line-walk">
+      <div class="row">
+        <div class="code-cell"><code>mask.shape[0]</code></div>
+        <div class="explain-cell"><p>取 batch 大小。当前例子中是 <code>2</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>torch.arange(mask.shape[0]).long()</code></div>
+        <div class="explain-cell"><p>生成 batch 下标：<code>[0, 1]</code>，表示第 0 条和第 1 条 session。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>torch.sum(mask, 1)</code></div>
+        <div class="explain-cell"><p>沿着序列长度维求和，得到每条 session 的真实长度。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>torch.sum(mask, 1) - 1</code></div>
+        <div class="explain-cell"><p>把真实长度变成最后真实点击的位置下标。</p></div>
+      </div>
+    </div>
+    <p>代入当前例子：</p>
+    <pre><code>mask = [
+  [1, 1, 1, 1],   # 真实长度 = 4
+  [1, 1, 0, 0]    # 真实长度 = 2
+]
+
+torch.sum(mask, 1)     = [4, 2]
+torch.sum(mask, 1) - 1 = [3, 1]</code></pre>
+    <p>于是高级索引等价于：</p>
+    <pre><code>ht = hidden[[0, 1], [3, 1]]
+
+也就是:
+ht[0] = hidden[0, 3]   # session 1 的最后真实点击：物品 2
+ht[1] = hidden[1, 1]   # session 2 的最后真实点击：物品 3</code></pre>
+    <p>所以：</p>
+    <pre><code>ht.shape = [B, H] = [2, 100]</code></pre>
+    <div class="card success">
+      <p><strong>一句话：</strong><code>ht</code> 是每条 session 的最后一个真实点击向量。它代表当前最靠近预测点的局部兴趣。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. 为什么最后点击这么重要？</h2>
+    <p>会话推荐通常没有长期用户画像，模型只能从短时间点击行为里判断下一步。最后一个真实点击往往最接近用户马上要做的动作。</p>
+    <p>例如：</p>
+    <pre><code>session = [手机壳, 充电线, 手机支架, 手机支架]</code></pre>
+    <p>最后点击是 <code>手机支架</code>，它比更早的 <code>手机壳</code> 更像“当前正在比较的东西”。这就是局部会话表示 <code>ht</code> 的直觉。</p>
+    <p>但只看最后点击也不够。用户前面点击过 <code>手机壳</code> 和 <code>充电线</code>，说明整体兴趣可能是“手机配件”。所以后面还要用 attention 从整条 session 里提取全局表示 <code>a</code>。</p>
+  </section>
+
+  <section>
+    <h2>6. 第二步：把 <code>ht</code> 变成可广播的 <code>q1</code></h2>
+    <p>看 <code>model.py</code> 第 96 行：</p>
+    <pre><code>q1 = self.linear_one(ht).view(ht.shape[0], 1, ht.shape[1])</code></pre>
+    <p>先经过一层线性层：</p>
+    <pre><code>self.linear_one(ht): [B, H] → [B, H]</code></pre>
+    <p>然后 <code>view(...)</code> 把形状改成：</p>
+    <pre><code>q1.shape = [B, 1, H]</code></pre>
+    <p>为什么中间维度是 <code>1</code>？因为后面要让同一条 session 的最后点击向量，和这条 session 中每个历史位置都相加。</p>
+    <pre><code>q1: [B, 1, H]
+q2: [B, L, H]
+
+q1 + q2 会广播成:
+[B, L, H]</code></pre>
+    <div class="card note">
+      <p><strong>广播的直觉：</strong><code>q1</code> 只有一个位置，但它会被“复制”到每个时间位置上，用来和所有历史点击做比较。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>7. 第三步：把每个历史点击变成 <code>q2</code></h2>
+    <p>看 <code>model.py</code> 第 97 行：</p>
+    <pre><code>q2 = self.linear_two(hidden)</code></pre>
+    <p><code>hidden</code> 是整条 session 每个位置的向量：</p>
+    <pre><code>hidden.shape = [B, L, H]</code></pre>
+    <p><code>linear_two</code> 会作用在最后一维 <code>H</code> 上，每个位置共享同一组线性层参数：</p>
+    <pre><code>self.linear_two(hidden): [B, L, H] → [B, L, H]</code></pre>
+    <p>此时：</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>变量</th>
+          <th>形状</th>
+          <th>直觉</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>q1</code></td>
+          <td><code>[B, 1, H]</code></td>
+          <td>最后点击经过线性变换后的查询信息。</td>
+        </tr>
+        <tr>
+          <td><code>q2</code></td>
+          <td><code>[B, L, H]</code></td>
+          <td>每个历史点击经过线性变换后的候选信息。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>8. 第四步：计算 attention 权重 <code>alpha</code></h2>
+    <p>看 <code>model.py</code> 第 98 行：</p>
+    <pre><code>alpha = self.linear_three(torch.sigmoid(q1 + q2))</code></pre>
+    <p>这行可以拆成三步：</p>
+    <pre><code>q1 + q2
+    ↓
+torch.sigmoid(...)
+    ↓
+self.linear_three(...)</code></pre>
+    <p>形状变化是：</p>
+    <pre><code>q1:             [B, 1, H]
+q2:             [B, L, H]
+q1 + q2:        [B, L, H]
+sigmoid 后:     [B, L, H]
+linear_three:   [B, L, 1]</code></pre>
+    <p><code>alpha[b, t, 0]</code> 是第 <code>b</code> 条 session 中第 <code>t</code> 个点击位置的重要性分数。它表达的是：</p>
+    <pre><code>在当前最后点击 ht 的语境下，
+这个历史点击位置应该被看重多少？</code></pre>
+    <div class="card warn">
+      <p><strong>易混点：</strong>这里的 <code>alpha</code> 没有经过 <code>softmax</code> 归一化。原代码直接使用线性层输出的标量分数做加权，再配合 <code>mask</code> 屏蔽 padding。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>9. 第五步：用 <code>alpha</code> 聚合全局表示 <code>a</code></h2>
+    <p>看 <code>model.py</code> 第 99 行：</p>
+    <pre><code>a = torch.sum(alpha * hidden * mask.view(mask.shape[0], -1, 1).float(), 1)</code></pre>
+    <p>先看 mask 的形状变化：</p>
+    <pre><code>mask.shape                                  = [B, L]
+mask.view(mask.shape[0], -1, 1).float()    = [B, L, 1]</code></pre>
+    <p>为什么要变成 <code>[B,L,1]</code>？因为它要和 <code>alpha</code>、<code>hidden</code> 按位置相乘：</p>
+    <pre><code>alpha: [B, L, 1]
+hidden: [B, L, H]
+mask:  [B, L, 1]
+
+alpha * hidden * mask → [B, L, H]</code></pre>
+    <p>这里每个位置都发生了这样的事：</p>
+    <pre><code>位置向量 hidden[b,t]
+乘以 attention 权重 alpha[b,t]
+再乘以 mask[b,t]</code></pre>
+    <p>如果 <code>mask[b,t] = 0</code>，这个位置是 padding，整行向量会被乘成 0，不参与 session 表示。</p>
+    <p>最后：</p>
+    <pre><code>torch.sum(..., 1)</code></pre>
+    <p>沿着序列长度维 <code>L</code> 求和，把多个点击位置聚合成一个向量：</p>
+    <pre><code>[B, L, H] → [B, H]</code></pre>
+    <div class="card success">
+      <p><strong>一句话：</strong><code>a</code> 是整条 session 的全局表示。它不是简单平均，而是被最后点击 <code>ht</code> 影响过的 attention 加权和。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>10. 用一个二维小例子看懂 <code>a</code></h2>
+    <p>先把真实维度 <code>H=100</code> 简化成 <code>H=2</code>。假设某条 session 有三个真实点击和一个 padding：</p>
+    <pre><code>hidden[0] = [
+  [1.0, 0.0],   # 点击 1
+  [0.0, 2.0],   # 点击 2
+  [3.0, 1.0],   # 点击 3
+  [9.0, 9.0]    # padding，占位向量
+]
+
+alpha[0] = [
+  [0.2],
+  [0.5],
+  [1.0],
+  [0.8]
+]
+
+mask[0] = [1, 1, 1, 0]</code></pre>
+    <p>逐位置相乘：</p>
+    <pre><code>点击 1: 0.2 * [1.0, 0.0] * 1 = [0.2, 0.0]
+点击 2: 0.5 * [0.0, 2.0] * 1 = [0.0, 1.0]
+点击 3: 1.0 * [3.0, 1.0] * 1 = [3.0, 1.0]
+padding: 0.8 * [9.0, 9.0] * 0 = [0.0, 0.0]</code></pre>
+    <p>再沿着点击位置求和：</p>
+    <pre><code>a[0] = [0.2, 0.0] + [0.0, 1.0] + [3.0, 1.0] + [0.0, 0.0]
+     = [3.2, 2.0]</code></pre>
+    <p>这个例子里，padding 虽然有向量、有 alpha，但因为 <code>mask=0</code>，不会影响最终表示。</p>
+  </section>
+
+  <section>
+    <h2>11. 第六步：hybrid 和 nonhybrid 的区别</h2>
+    <p>看 <code>model.py</code> 第 100–101 行：</p>
+    <pre><code>if not self.nonhybrid:
+    a = self.linear_transform(torch.cat([a, ht], 1))</code></pre>
+    <p>默认情况下，<code>self.nonhybrid</code> 是 <code>False</code>，所以会进入这个分支。</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>模式</th>
+          <th>代码行为</th>
+          <th>最终用于打分的 session 表示</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>hybrid</td>
+          <td><code>cat([a, ht])</code> 后再过 <code>linear_transform</code></td>
+          <td>同时包含全局兴趣和最后点击兴趣。</td>
+        </tr>
+        <tr>
+          <td>nonhybrid</td>
+          <td>跳过 <code>linear_transform</code></td>
+          <td>只使用 attention 聚合后的全局表示 <code>a</code>。</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>形状变化是：</p>
+    <pre><code>a:                  [B, H]
+ht:                 [B, H]
+torch.cat([a, ht], 1): [B, 2H]
+linear_transform:   [B, 2H] → [B, H]</code></pre>
+    <div class="card note">
+      <p><strong>读参数时注意：</strong>如果运行命令里加了 <code>--nonhybrid</code>，模型就不会把 <code>a</code> 和 <code>ht</code> 拼起来，而是直接用 <code>a</code> 去打分。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>12. 第七步：准备所有候选物品 embedding</h2>
+    <p>看 <code>model.py</code> 第 102 行：</p>
+    <pre><code>b = self.embedding.weight[1:]</code></pre>
+    <p><code>self.embedding.weight</code> 是整个物品 embedding 表：</p>
+    <pre><code>self.embedding.weight.shape = [n_node, H]</code></pre>
+    <p>第 0 行对应 padding 物品 <code>0</code>。padding 不是一个真实可推荐物品，所以打分时跳过它：</p>
+    <pre><code>self.embedding.weight[1:] → 只保留真实物品 1 到 n_node-1</code></pre>
+    <p>因此：</p>
+    <pre><code>b.shape = [n_node - 1, H]</code></pre>
+    <p>这一步非常影响后面的标签编号：因为 <code>b[0]</code> 对应真实物品 <code>1</code>，<code>b[1]</code> 对应真实物品 <code>2</code>，所以训练时目标要使用 <code>targets - 1</code>。这个对应关系会在阶段 9 继续展开。</p>
+  </section>
+
+  <section>
+    <h2>13. 第八步：矩阵乘法得到 <code>scores</code></h2>
+    <p>看 <code>model.py</code> 第 103 行：</p>
+    <pre><code>scores = torch.matmul(a, b.transpose(1, 0))</code></pre>
+    <p>此时：</p>
+    <pre><code>a.shape              = [B, H]
+b.shape              = [n_node - 1, H]
+b.transpose(1, 0)    = [H, n_node - 1]</code></pre>
+    <p>矩阵乘法：</p>
+    <pre><code>[B, H] × [H, n_node - 1] → [B, n_node - 1]</code></pre>
+    <p>所以：</p>
+    <pre><code>scores.shape = [B, n_node - 1]</code></pre>
+    <p><code>scores[b, j]</code> 表示第 <code>b</code> 条 session 对候选物品列 <code>j</code> 的预测分数。因为跳过了 padding，第 <code>j</code> 列对应真实物品 id <code>j + 1</code>。</p>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th><code>scores</code> 列</th>
+          <th>对应 <code>b</code> 的行</th>
+          <th>对应真实物品 id</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>0</code></td>
+          <td><code>b[0]</code></td>
+          <td><code>1</code></td>
+        </tr>
+        <tr>
+          <td><code>1</code></td>
+          <td><code>b[1]</code></td>
+          <td><code>2</code></td>
+        </tr>
+        <tr>
+          <td><code>2</code></td>
+          <td><code>b[2]</code></td>
+          <td><code>3</code></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="card success">
+      <p><strong>一句话：</strong><code>scores</code> 是“每条 session 对每个真实候选物品的匹配分数”。分数越高，模型越倾向把该物品推荐为下一次点击。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>14. 逐行代码总拆解</h2>
+    <div class="line-walk">
+      <div class="row">
+        <div class="code-cell"><code>ht = hidden[batch_index, last_index]</code></div>
+        <div class="explain-cell"><p>取每条 session 最后一个真实点击的向量，得到 <code>[B,H]</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>q1 = linear_one(ht).view(B,1,H)</code></div>
+        <div class="explain-cell"><p>把最后点击变成 query，并调整成能和所有历史位置相加的形状。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>q2 = linear_two(hidden)</code></div>
+        <div class="explain-cell"><p>把每个历史点击位置都投影到 attention 空间。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>alpha = linear_three(sigmoid(q1 + q2))</code></div>
+        <div class="explain-cell"><p>计算每个历史位置的重要性标量，得到 <code>[B,L,1]</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>a = sum(alpha * hidden * mask, dim=1)</code></div>
+        <div class="explain-cell"><p>屏蔽 padding 后，把所有历史位置加权求和，得到全局 session 表示 <code>[B,H]</code>。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>a = linear_transform(cat([a, ht]))</code></div>
+        <div class="explain-cell"><p>hybrid 模式下融合全局表示和最后点击表示。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>b = embedding.weight[1:]</code></div>
+        <div class="explain-cell"><p>取所有真实候选物品的 embedding，跳过 padding 0。</p></div>
+      </div>
+      <div class="row">
+        <div class="code-cell"><code>scores = matmul(a, b.T)</code></div>
+        <div class="explain-cell"><p>计算 session 表示与每个候选物品的匹配分数。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>15. 和论文概念怎么对应？</h2>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>论文概念</th>
+          <th>代码变量</th>
+          <th>解释</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>local preference</td>
+          <td><code>ht</code></td>
+          <td>最后一个点击位置的表示。</td>
+        </tr>
+        <tr>
+          <td>attention weights</td>
+          <td><code>alpha</code></td>
+          <td>每个历史点击位置的重要性分数。</td>
+        </tr>
+        <tr>
+          <td>global preference</td>
+          <td><code>a</code> 在拼接前</td>
+          <td>所有历史点击按 attention 加权后的聚合表示。</td>
+        </tr>
+        <tr>
+          <td>hybrid preference</td>
+          <td><code>linear_transform(torch.cat([a, ht], 1))</code></td>
+          <td>把全局兴趣和局部兴趣合并后的最终 session 表示。</td>
+        </tr>
+        <tr>
+          <td>recommendation scores</td>
+          <td><code>scores</code></td>
+          <td>最终 session 表示对所有候选物品的打分。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>16. 和会话意图研究的关系</h2>
+    <p>阶段 8 很贴近会话意图研究，因为它已经不只是“表示物品”，而是在回答“这条 session 的当前意图是什么”。</p>
+    <p>这段代码可以启发你以后改模型时思考三个位置：</p>
+    <ul>
+      <li><code>ht</code>：最后点击是否足够代表当前意图？是否需要最近多个点击？</li>
+      <li><code>alpha</code>：attention 是否能区分多个意图？是否需要多头或多兴趣表示？</li>
+      <li><code>a</code>：把所有历史点击压成一个向量是否损失了信息？是否需要多个 session intent 向量？</li>
+    </ul>
+    <p>读懂 <code>compute_scores()</code> 后，你就能更清楚地知道：SR-GNN 原版是在最后一步把一条 session 压缩成一个向量，再用这个向量去和所有物品做匹配。</p>
+  </section>
+
+  <section>
+    <h2>17. 容易混淆点整理</h2>
+    <table class="term-table">
+      <thead>
+        <tr>
+          <th>容易混的点</th>
+          <th>正确理解</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>compute_scores()</code> 里的 <code>hidden</code> 是图节点顺序吗？</td>
+          <td>不是。传进来的是阶段 7 得到的 <code>seq_hidden</code>，顺序是原始 session 点击顺序。</td>
+        </tr>
+        <tr>
+          <td><code>ht</code> 是不是每条 session 的平均表示？</td>
+          <td>不是。<code>ht</code> 是最后一个真实点击位置的表示。</td>
+        </tr>
+        <tr>
+          <td><code>alpha</code> 是不是候选物品分数？</td>
+          <td>不是。<code>alpha</code> 是历史点击位置的 attention 权重，候选物品分数是最后的 <code>scores</code>。</td>
+        </tr>
+        <tr>
+          <td>为什么 <code>mask</code> 要乘进去？</td>
+          <td>为了让 padding 位置不参与全局 session 表示。</td>
+        </tr>
+        <tr>
+          <td>为什么 <code>embedding.weight[1:]</code> 要跳过第 0 行？</td>
+          <td>因为物品 <code>0</code> 是 padding，占位符不能作为推荐目标。</td>
+        </tr>
+        <tr>
+          <td>为什么后面训练要用 <code>targets - 1</code>？</td>
+          <td>因为 <code>scores</code> 的第 0 列对应真实物品 id <code>1</code>，列编号比真实物品 id 小 1。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>18. 阶段 8 总流程图</h2>
+    <pre><code>seq_hidden hidden: [B, L, H]
+mask:              [B, L]
+    ↓
+真实长度 = sum(mask, dim=1)
+最后位置 = 真实长度 - 1
+    ↓
+ht = 每条 session 最后真实点击表示
+ht: [B, H]
+    ↓
+q1 = linear_one(ht).view(B, 1, H)
+q2 = linear_two(hidden)
+alpha = linear_three(sigmoid(q1 + q2))
+alpha: [B, L, 1]
+    ↓
+a = sum(alpha * hidden * mask, dim=1)
+a: [B, H]
+    ↓
+hybrid 模式:
+a = linear_transform(cat([a, ht]))
+a: [B, H]
+    ↓
+b = embedding.weight[1:]
+b: [n_node - 1, H]
+    ↓
+scores = a @ b.T
+scores: [B, n_node - 1]</code></pre>
+  </section>
+
+  <section>
+    <h2>19. 小测验</h2>
+    <div class="quiz" data-quiz>
+      <p><strong>问题 1：</strong><code>ht</code> 表示什么？</p>
+      <button data-correct="false">所有点击位置的平均向量</button>
+      <button data-correct="true">每条 session 最后一个真实点击的向量</button>
+      <button data-correct="false">所有候选物品的 embedding</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 2：</strong><code>alpha.shape</code> 是什么？</p>
+      <button data-correct="false">[B, H]</button>
+      <button data-correct="true">[B, L, 1]</button>
+      <button data-correct="false">[B, n_node - 1]</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 3：</strong><code>mask</code> 在 <code>a = torch.sum(...)</code> 中的作用是什么？</p>
+      <button data-correct="false">让模型学习更快</button>
+      <button data-correct="true">屏蔽 padding 位置</button>
+      <button data-correct="false">把物品 id 减 1</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 4：</strong>hybrid 模式下，最终 session 表示融合了哪两类信息？</p>
+      <button data-correct="true">全局 attention 表示和最后点击表示</button>
+      <button data-correct="false">入边矩阵和出边矩阵</button>
+      <button data-correct="false">训练集和测试集</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="quiz" data-quiz>
+      <p><strong>问题 5：</strong><code>scores.shape</code> 是什么？</p>
+      <button data-correct="false">[B, L, H]</button>
+      <button data-correct="false">[n_node - 1, H]</button>
+      <button data-correct="true">[B, n_node - 1]</button>
+      <p class="feedback" data-feedback></p>
+    </div>
+
+    <div class="card note">
+      <p><strong>学完本页后，请尝试不用看答案回答：</strong></p>
+      <ol class="checkpoint">
+        <li><code>torch.sum(mask, 1) - 1</code> 为什么能找到最后真实点击位置？</li>
+        <li><code>q1</code> 为什么要变成 <code>[B,1,H]</code>？</li>
+        <li><code>alpha</code> 是对“历史点击位置”打分，还是对“候选物品”打分？</li>
+        <li><code>a</code> 和 <code>ht</code> 分别代表什么？</li>
+        <li><code>embedding.weight[1:]</code> 为什么会导致后面使用 <code>targets - 1</code>？</li>
+      </ol>
+      <p>如果能把这五个问题说清楚，阶段 8 的主干就通了。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>参考</h2>
+    <ul>
+      <li><a href="../reference/sr-gnn-code-learning-map.html">SR-GNN 代码学习地图</a></li>
+      <li><a href="./0003-stage-7-alias-seq-hidden.html">上一课：阶段 7 alias_inputs 与 seq_hidden</a></li>
+      <li><a href="https://ojs.aaai.org/index.php/AAAI/article/view/3804">SR-GNN AAAI 官方论文页</a></li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

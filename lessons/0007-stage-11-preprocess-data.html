@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阶段 11：preprocess.py 数据预处理</title>
+  <link rel="stylesheet" href="../assets/course.css">
+  <script defer src="../assets/quiz.js"></script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <p class="eyebrow">SR-GNN 阶段 11</p>
+    <h1>preprocess.py：从点击日志到训练样本</h1>
+    <p class="subtitle">本课解释原始 CSV 点击日志如何变成 PyTorch 主程序读取的 <code>train.txt</code>、<code>test.txt</code>，以及为什么物品 id 必须从 1 开始。</p>
+  </section>
+  <section>
+    <h2>1. 预处理在整个项目中的位置</h2>
+    <pre><code>原始点击日志 CSV / DAT
+    ↓
+datasets/preprocess.py
+    ↓
+train.txt、test.txt、all_train_seq.txt（pickle）
+    ↓
+pytorch_code/main.py 的 pickle.load(...)
+    ↓
+Data → SessionGraph → 训练与评估</code></pre>
+    <p>前九阶段从已经生成好的 <code>(sessions, targets)</code> 开始。本课补上它们是怎样从原始点击记录产生的。</p>
+  </section>
+  <section>
+    <h2>2. 对应代码位置</h2>
+    <table class="code-map">
+      <thead><tr><th>行号</th><th>工作</th></tr></thead>
+      <tbody>
+        <tr><td>17–28</td><td>读取 <code>--dataset</code>，决定原始文件名称和格式。</td></tr>
+        <tr><td>29–73</td><td>读取日志，按 session 聚合点击，并记录 session 日期。</td></tr>
+        <tr><td>75–101</td><td>删除长度为 1 的 session，过滤低频物品。</td></tr>
+        <tr><td>103–129</td><td>按时间切分训练 session 与测试 session。</td></tr>
+        <tr><td>131–178</td><td>只用训练集建立物品 id 映射；测试未知物品被丢弃。</td></tr>
+        <tr><td>181–203</td><td>把一条完整 session 展开为多个“前缀 → 下一物品”样本。</td></tr>
+        <tr><td>211–245</td><td>按数据集写出 pickle 文件。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section>
+    <h2>3. 原始日志先按 session 聚合</h2>
+    <pre><code>sess_clicks = {}
+sess_date = {}
+
+for data in reader:
+    sessid = data['session_id']
+    ...
+    if sessid in sess_clicks:
+        sess_clicks[sessid] += [item]
+    else:
+        sess_clicks[sessid] = [item]</code></pre>
+    <p>原始文件通常一行代表一次点击。循环后，字典把相同 session 的点击收集到一起：</p>
+    <pre><code>原始行:
+S1, 物品 A
+S1, 物品 B
+S2, 物品 C
+
+聚合后:
+sess_clicks = {
+  'S1': [A, B],
+  'S2': [C]
+}</code></pre>
+    <p><code>sess_date</code> 记录每个 session 的时间，用于后面的时间切分。</p>
+  </section>
+  <section>
+    <h2>4. 为什么不同数据集读取方式不同？</h2>
+    <pre><code>if opt.dataset == 'yoochoose':
+    reader = csv.DictReader(f, delimiter=',')
+else:
+    reader = csv.DictReader(f, delimiter=';')</code></pre>
+    <p>Yoochoose 用逗号分隔，并有 <code>timestamp</code>；Diginetica / sample 用分号分隔，并使用 <code>eventdate</code> 与 <code>timeframe</code>。</p>
+    <p>对 Diginetica，代码先保存：</p>
+    <pre><code>item = data['item_id'], int(data['timeframe'])</code></pre>
+    <p>然后按 <code>timeframe</code> 排序，最后只保留物品 id：</p>
+    <pre><code>sorted_clicks = sorted(sess_clicks[i], key=operator.itemgetter(1))
+sess_clicks[i] = [c[0] for c in sorted_clicks]</code></pre>
+    <p>原因是推荐模型必须知道点击先后顺序；文件中同一 session 的行不应仅靠读取顺序盲目相信。</p>
+  </section>
+  <section>
+    <h2>5. 两轮过滤：保证样本有监督信号</h2>
+    <p>第一轮删除长度为 1 的 session：</p>
+    <pre><code>if len(sess_clicks[s]) == 1:
+    del sess_clicks[s]</code></pre>
+    <p>因为只有一个物品时，没有“历史点击 → 下一物品”这一对训练信号。</p>
+    <p>第二轮统计全体 session 中的物品频率：</p>
+    <pre><code>filseq = list(filter(lambda i: iid_counts[i] >= 5, curseq))</code></pre>
+    <p>只保留出现至少 5 次的物品。过滤后，若 session 少于 2 个点击，仍然删除：</p>
+    <pre><code>if len(filseq) &lt; 2:
+    del sess_clicks[s]</code></pre>
+    <div class="card note"><p><strong>注意：</strong>这一步会改变原 session 的长度和内容，所以后面的训练样本是“过滤后的点击序列”，不是原始日志的逐字复制。</p></div>
+  </section>
+  <section>
+    <h2>6. 为什么按时间而不是随机切测试集？</h2>
+    <pre><code>maxdate = 最大 session 时间
+splitdate = maxdate - 7 天    # Diginetica
+splitdate = maxdate - 1 天    # Yoochoose
+
+tra_sess = 时间早于 splitdate 的 session
+tes_sess = 时间晚于 splitdate 的 session</code></pre>
+    <p>推荐系统预测的是未来行为。按时间切分能避免训练集看到测试期之后的信息，更接近真实部署情境。</p>
+    <p>随后代码按日期排序 session；这也保证后面的 Yoochoose 最近 1/4、1/64 训练切片真正对应更靠近测试期的数据。</p>
+  </section>
+  <section>
+    <h2>7. 训练集建立物品映射：为什么从 1 开始？</h2>
+    <pre><code>item_dict = {}
+item_ctr = 1
+
+if i in item_dict:
+    outseq += [item_dict[i]]
+else:
+    outseq += [item_ctr]
+    item_dict[i] = item_ctr
+    item_ctr += 1</code></pre>
+    <p>原始物品 id 可能是字符串或很大的不连续数字。模型需要紧凑的整数下标，于是预处理重新编号：</p>
+    <pre><code>原始物品: [SKU-88, SKU-16, SKU-88]
+映射结果: [1, 2, 1]</code></pre>
+    <p>从 <code>1</code> 开始是为了把 <code>0</code> 永久留给 padding。这正是后续 <code>embedding.weight[1:]</code> 与 <code>targets - 1</code> 的源头。</p>
+  </section>
+  <section>
+    <h2>8. 测试集为什么忽略训练中没见过的物品？</h2>
+    <pre><code>for i in seq:
+    if i in item_dict:
+        outseq += [item_dict[i]]</code></pre>
+    <p>embedding 表只为训练集物品建立了行。测试期首次出现的新物品没有训练 embedding，也没有可比较的候选类别，所以该代码将其从测试序列中移除。</p>
+    <p>移除后若剩余点击不足两个，整个 session 被跳过：</p>
+    <pre><code>if len(outseq) &lt; 2:
+    continue</code></pre>
+    <div class="card warn"><p><strong>这意味着：</strong>原版 SR-GNN 不处理冷启动新物品。研究新物品推荐时，需要另行设计特征或未知物品策略。</p></div>
+  </section>
+  <section>
+    <h2>9. <code>process_seqs()</code>：一条 session 如何变成多个样本？</h2>
+    <pre><code>for i in range(1, len(seq)):
+    tar = seq[-i]
+    labs += [tar]
+    out_seqs += [seq[:-i]]</code></pre>
+    <p>假设已经重编号的完整 session 为：</p>
+    <pre><code>seq = [1, 2, 3, 4]</code></pre>
+    <p>循环从尾部依次切出 target：</p>
+    <table class="term-table">
+      <thead><tr><th><code>i</code></th><th><code>seq[:-i]</code>，输入历史</th><th><code>seq[-i]</code>，target</th></tr></thead>
+      <tbody>
+        <tr><td><code>1</code></td><td><code>[1, 2, 3]</code></td><td><code>4</code></td></tr>
+        <tr><td><code>2</code></td><td><code>[1, 2]</code></td><td><code>3</code></td></tr>
+        <tr><td><code>3</code></td><td><code>[1]</code></td><td><code>2</code></td></tr>
+      </tbody>
+    </table>
+    <p>因此一条长度为 4 的完整会话产生 3 条监督样本。主程序读取到的正是：</p>
+    <pre><code>sessions = [[1, 2, 3], [1, 2], [1]]
+targets  = [4, 3, 2]</code></pre>
+  </section>
+  <section>
+    <h2>10. 最终写出了什么文件？</h2>
+    <pre><code>tra = (tr_seqs, tr_labs)
+tes = (te_seqs, te_labs)
+
+pickle.dump(tra, open('sample/train.txt', 'wb'))
+pickle.dump(tes, open('sample/test.txt', 'wb'))
+pickle.dump(tra_seqs, open('sample/all_train_seq.txt', 'wb'))</code></pre>
+    <table class="term-table">
+      <thead><tr><th>文件</th><th>内容</th><th>谁读取它</th></tr></thead>
+      <tbody>
+        <tr><td><code>train.txt</code></td><td><code>(训练前缀序列, 训练 target)</code></td><td>PyTorch <code>main.py</code></td></tr>
+        <tr><td><code>test.txt</code></td><td><code>(测试前缀序列, 测试 target)</code></td><td>PyTorch <code>main.py</code></td></tr>
+        <tr><td><code>all_train_seq.txt</code></td><td>未展开的完整训练 session</td><td>可选全局图代码；当前 PyTorch 主线未启用。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section>
+    <h2>11. Yoochoose 的 1/4 与 1/64 是什么？</h2>
+    <pre><code>split4, split64 = int(len(tr_seqs) / 4), int(len(tr_seqs) / 64)
+tra4  = tr_seqs[-split4:]
+tra64 = tr_seqs[-split64:]</code></pre>
+    <p>Yoochoose 数据集很大，原论文常使用较小的最近数据子集进行实验。这里取训练样本序列末尾的 1/4 或 1/64，写进 <code>yoochoose1_4</code> 与 <code>yoochoose1_64</code> 文件夹。</p>
+  </section>
+  <section>
+    <h2>12. 数据流总图</h2>
+    <pre><code>点击日志
+→ 按 session 聚合 + 时间排序
+→ 删除短 session + 低频物品
+→ 时间切分 train / test
+→ 用训练集建立 item id: 1..N
+→ 测试集删除未知物品
+→ 完整 session 展开为前缀 → target
+→ pickle 保存
+→ main.py 读取</code></pre>
+  </section>
+  <section>
+    <h2>13. 小测验</h2>
+    <div class="quiz" data-quiz><p><strong>问题 1：</strong>物品重新编号为何从 1 开始？</p><button data-correct="true">把 0 留给 padding</button><button data-correct="false">Python 列表从 1 开始</button><button data-correct="false">让 softmax 输出 1</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 2：</strong><code>[1, 2, 3, 4]</code> 会产生多少条前缀训练样本？</p><button data-correct="false">1</button><button data-correct="true">3</button><button data-correct="false">4</button><p class="feedback" data-feedback></p></div>
+    <div class="quiz" data-quiz><p><strong>问题 3：</strong>测试期新出现、训练集未见过的物品如何处理？</p><button data-correct="true">从该测试 session 中移除</button><button data-correct="false">自动获得新的 embedding 行</button><button data-correct="false">替换成 target</button><p class="feedback" data-feedback></p></div>
+  </section>
+  <section><h2>参考</h2><ul><li><a href="../datasets/preprocess.py">preprocess.py</a></li><li><a href="../pytorch_code/main.py">PyTorch main.py</a></li><li><a href="./0005-stage-9-loss-evaluation.html">阶段 9：打分、损失和评估</a></li></ul></section>
+</main>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SR-GNN 代码学习地图</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.65; max-width: 880px; margin: 40px auto; padding: 0 24px; color: #1f2937; }
+    h1 { font-size: 2rem; margin-bottom: .25rem; }
+    h2 { margin-top: 2rem; border-top: 1px solid #e5e7eb; padding-top: 1.2rem; }
+    code { background: #f3f4f6; padding: .1rem .3rem; border-radius: 4px; }
+    .stage { border-left: 4px solid #2563eb; padding: .75rem 1rem; background: #f8fafc; margin: 1rem 0; }
+    .done { border-left-color: #16a34a; }
+    .now { border-left-color: #f59e0b; }
+    .next { border-left-color: #64748b; }
+    @media print { body { margin: 16px auto; } .stage { break-inside: avoid; } }
+  </style>
+</head>
+<body>
+  <h1>SR-GNN 代码学习地图</h1>
+  <p>目标：为会话推荐与会话意图研究建立代码阅读和 PyTorch 实现基础。</p>
+
+  <h2>学习阶段</h2>
+
+  <div class="stage done">
+    <strong>阶段 1：入口 <code>main.py</code></strong>
+    <p>理解参数、数据加载、<code>Data</code> 对象、<code>SessionGraph</code> 模型、训练循环和最佳结果记录。</p>
+  </div>
+
+  <div class="stage done">
+    <strong>阶段 2：原始训练数据结构</strong>
+    <p>理解 <code>pickle.load</code> 读出的对象是 <code>(sessions, targets)</code>，一条样本形如 <code>[1,2,3] → 4</code>，<code>0</code> 留给 padding。</p>
+  </div>
+
+  <div class="stage done">
+    <strong>阶段 3：<code>Data</code> 基础整理</strong>
+    <p>理解 padding、mask、<code>np.asarray</code>、shuffle、<code>generate_batch()</code> 和 batch 下标。</p>
+  </div>
+
+  <div class="stage done">
+    <strong>阶段 4：<code>Data.get_slice()</code> 会话图构建</strong>
+    <p>当前重点：<code>items</code>、<code>n_node</code>、<code>A</code>、<code>alias_inputs</code>，以及入边/出边邻接矩阵。</p>
+  </div>
+
+  <div class="stage done">
+    <strong><a href="../lessons/0001-stage-5-embedding-forward.html">阶段 5：<code>SessionGraph.forward()</code> 与 embedding</a></strong>
+    <p>理解 <code>items</code> 如何变成物品向量，<code>A</code> 如何进入 GNN。</p>
+  </div>
+
+  <div class="stage done">
+    <strong><a href="../lessons/0002-stage-6-gnn-cell.html">阶段 6：<code>GNN.GNNCell()</code> 门控传播</a></strong>
+    <p>理解入边消息、出边消息、门控更新和节点表示变化。</p>
+  </div>
+
+  <div class="stage done">
+    <strong><a href="../lessons/0003-stage-7-alias-seq-hidden.html">阶段 7：<code>alias_inputs</code> 还原序列表示</a></strong>
+    <p>理解图节点表示如何恢复成原始 session 顺序表示。</p>
+  </div>
+
+  <div class="stage done">
+    <strong><a href="../lessons/0004-stage-8-compute-scores-session-representation.html">阶段 8：<code>compute_scores()</code> 会话表示</a></strong>
+    <p>理解局部会话表示 <code>ht</code>、全局 attention 表示 <code>a</code>、hybrid/nonhybrid，这一阶段最贴近会话意图研究。</p>
+  </div>
+
+  <div class="stage done">
+    <strong><a href="../lessons/0005-stage-9-loss-evaluation.html">阶段 9：打分、损失和评估</a></strong>
+    <p>理解 <code>scores</code>、<code>targets - 1</code>、<code>CrossEntropyLoss</code>、<code>topk(20)</code>、Hit@20 和 MRR@20。</p>
+  </div>
+
+  <div class="stage next">
+    <strong><a href="../lessons/0006-stage-10-experiment-control.html">阶段 10：训练入口与实验控制</a></strong>
+    <p>补齐 <code>main.py</code> 的参数、验证集、模型创建、最佳结果记录、early stopping、学习率调度和未启用的全局图代码。</p>
+  </div>
+
+  <div class="stage next">
+    <strong><a href="../lessons/0007-stage-11-preprocess-data.html">阶段 11：<code>preprocess.py</code> 数据预处理</a></strong>
+    <p>理解原始点击日志如何按时间切分、过滤、重编号并展开为 <code>(sessions, targets)</code> pickle 文件。</p>
+  </div>
+
+  <div class="stage next">
+    <strong><a href="../lessons/0008-appendix-tensorflow-implementation.html">附录：TensorFlow 版实现对照</a></strong>
+    <p>明确 <code>tensorflow_code/</code> 是独立的 TensorFlow 1.x 实现，并与 PyTorch 主线逐项对照。</p>
+  </div>
+
+  <h2>复习提示</h2>
+  <p>每次学习新阶段前，先尝试从记忆中说出上一阶段 3 个核心变量的含义。遇到不清楚的代码行，直接问 agent，让它用一个极小例子手推。</p>
+</body>
+</html>
